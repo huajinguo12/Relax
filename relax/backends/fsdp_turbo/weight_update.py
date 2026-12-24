@@ -40,6 +40,8 @@ collectives under a dummy partition and submit nothing.
 from __future__ import annotations
 
 import os
+import re
+import socket
 import time
 from argparse import Namespace
 from collections.abc import Callable, Iterable, Sequence
@@ -237,7 +239,7 @@ def _mesh_ep_group_ranks(mesh, ep_dim: int) -> list[int]:
     return mesh.mesh[tuple(index)].tolist()
 
 
-def _expert_local_geometry(tensor: DTensor, ipc_group) -> tuple[bool, str]:
+def _expert_local_geometry(tensor: DTensor, stage_ranks: Sequence[int]) -> tuple[bool, str]:
     """Whether per-expert local sync covers the engine from this rank's
     placement.
 
@@ -254,15 +256,15 @@ def _expert_local_geometry(tensor: DTensor, ipc_group) -> tuple[bool, str]:
         if isinstance(placement, Shard) and placement.dim != 0:
             if tensor.shape[placement.dim] % mesh.size(mesh_dim):
                 return False, f"expert tensor dim {placement.dim} shards unevenly across its mesh axis"
-    if ipc_group is None:
+    if not stage_ranks:
         return False, "rollout engines are not colocated for IPC weight sync"
     ep_ranks = _mesh_ep_group_ranks(mesh, info.ep_dim)
-    ipc_ranks = dist.get_process_group_ranks(ipc_group)
+    ipc_ranks = list(stage_ranks)
     # Ordered comparison: the EFS gather delivers the EP axis in mesh order,
     # and engine slot i only applies the contiguous expert block worker i
     # owns, so a rank-order mismatch would silently misroute the blocks.
     if ep_ranks != ipc_ranks:
-        return False, f"EP group ranks {ep_ranks} do not match the engine IPC gather group {ipc_ranks}"
+        return False, f"EP group ranks {ep_ranks} do not match the rollout stage {ipc_ranks}"
     return True, ""
 
 
@@ -309,11 +311,35 @@ def _query_engine_layouts(engines: Sequence[ActorHandle], group) -> list[dict]:
     return layouts
 
 
-def _engine_layout_is_static(config: dict) -> bool:
+_KIMI_TEXT_LAYER = re.compile(r"^(?:language_model\.)?model\.layers\.(\d+)\.")
+
+
+def _kimi_stage_owns_weight(name: str, stage: int, bounds: tuple[int, int]) -> bool:
+    layer = _KIMI_TEXT_LAYER.match(name)
+    if layer:
+        return bounds[0] <= int(layer[1]) < bounds[1]
+    language_name = name.removeprefix("language_model.")
+    if language_name.startswith("model.embed_tokens."):
+        return stage == 0
+    if language_name.startswith(("lm_head.", "model.norm.", "model.output_attn_res_")):
+        return stage == 1
+    # The Kimi vision tower and projector are instantiated on both stages.
+    # The HF loader resolves any other shared non-layer weights.
+    return True
+
+
+def _stage_ipc_ranks(ranks: Sequence[int], slot: int, tp: int, pp: int) -> tuple[int, tuple[int, ...]]:
+    if tp <= 0 or pp <= 0 or len(ranks) != tp * pp or not 0 <= slot < len(ranks):
+        raise ValueError(f"Invalid rollout slot {slot} for TP{tp}/PP{pp} and {len(ranks)} ranks")
+    stage = slot // tp
+    return stage, tuple(ranks[stage * tp : (stage + 1) * tp])
+
+
+def _engine_layout_is_static(config: dict, pp_size: int = 1) -> bool:
     """Whether the engine's resolved expert layout keeps the stock static
     expert-to-worker mapping the per-expert stream relies on."""
     return not (
-        config.get("pp_size") not in (None, 1)
+        int(config.get("pp_size") or 1) != pp_size
         or int(config.get("moe_dp_size") or 1) != 1
         or int(config.get("dwdp_size") or 1) != 1
         or config.get("enable_eplb")
@@ -622,6 +648,11 @@ class FSDPTurboUpdateWeight:
         self._ipc_group_ranks: tuple[tuple[int, ...], ...] | None = None
         self._ipc_gather_src: int | None = None
         self._ipc_same_node = True
+        self._ipc_stage_ranks: tuple[int, ...] = ()
+        self._ipc_stage_slot = -1
+        self._ipc_stage = 0
+        self._ipc_stage_bounds: tuple[int, int] | None = None
+        self._ipc_payload_hosts: list[str] | None = None
         self._ipc_engine: ActorHandle | None = None
         self._ipc_engine_index: int | None = None
         self.rollout_engines: list[ActorHandle] = []
@@ -703,13 +734,47 @@ class FSDPTurboUpdateWeight:
         # failed recovery); stale handles would route chunks to dead engines.
         self._ipc_engine = None
         self._ipc_engine_index = None
+        self._ipc_stage_ranks = ()
+        self._ipc_stage_slot = -1
+        self._ipc_stage_bounds = None
+        self._ipc_payload_hosts = None
+        pp = int(self.args.sglang_pp_size)
+        hosts = None
+        if pp > 1:
+            inner = getattr(self.model, "model", self.model)
+            config = getattr(inner, "config", None)
+            text_config = getattr(config, "text_config", config)
+            if (
+                pp != 2
+                or not getattr(inner, "_relax_kimi_grpo", False)
+                or getattr(text_config, "num_hidden_layers", None) != 93
+                or getattr(self.args, "use_shard_p2p_weight_sync", False)
+                or not _SYNC_CPU_SHM
+            ):
+                raise ValueError("PP2 stream requires full-layer Kimi GRPO with host IPC and no Shard P2P")
+            if len(group_ranks) != 2 or any(len(ranks) != 256 for ranks in group_ranks):
+                raise ValueError("Kimi PP2 rollout requires two 256-rank engine groups")
+            if [rank for ranks in group_ranks for rank in ranks] != list(range(dist.get_world_size())):
+                raise ValueError("Kimi PP2 rollout requires colocated slots to cover all training ranks in order")
+            group = get_gloo_group()
+            hosts = [None] * dist.get_world_size(group)
+            dist.all_gather_object(hosts, socket.gethostname(), group=group)
         for index, engine in enumerate(self.rollout_engines):
             start = engine_gpu_offsets[index]
             end = start + engine_gpu_counts[index]
             if start <= dist.get_rank() < end:
                 self._ipc_engine = engine
                 self._ipc_engine_index = index
-                self._ple_tp_size = engine_gpu_counts[index] // self.args.sglang_pp_size
+                self._ple_tp_size = engine_gpu_counts[index] // pp
+                self._ipc_stage, self._ipc_stage_ranks = _stage_ipc_ranks(
+                    group_ranks[index], dist.get_rank() - start, self._ple_tp_size, pp
+                )
+                self._ipc_stage_slot = (dist.get_rank() - start) % self._ple_tp_size
+                if hosts is not None:
+                    from sglang.srt.distributed.utils import get_pp_indices
+
+                    self._ipc_stage_bounds = get_pp_indices(93, self._ipc_stage, pp)
+                    self._ipc_payload_hosts = [hosts[rank] for rank in group_ranks[index]]
         self._expert_sync_mode_local = None
         self._expert_partition = None
 
@@ -810,7 +875,7 @@ class FSDPTurboUpdateWeight:
         uncovered = self._ipc_gather_group is None
         if has_expert_stream:
             layouts = _query_engine_layouts(self.rollout_engines, get_gloo_group())
-            feasible, reason = _expert_local_geometry(expert_param, self._ipc_gather_group)
+            feasible, reason = _expert_local_geometry(expert_param, self._ipc_stage_ranks)
             if uncovered:
                 # GenRM split bundles: this rank's GPU slot hosts a reward
                 # model engine, so it can neither stream to nor cover a
@@ -839,15 +904,15 @@ class FSDPTurboUpdateWeight:
                 # misread the engine as TP-only and mask a broken invariant.
                 assert self._ipc_engine_index is not None
                 config: dict = layouts[self._ipc_engine_index]
-                group_size = dist.get_world_size(group=self._ipc_gather_group)
+                group_size = len(self._ipc_stage_ranks)
                 engine_ep = int(config.get("ep_size") or 1)
                 tp_size = int(config.get("tp_size") or 1)
                 if tp_size != group_size:
                     static_ok = 0
                     reason = f"the engine's TP size {tp_size} does not match its {group_size}-rank gather group"
-                elif not _engine_layout_is_static(config):
+                elif not _engine_layout_is_static(config, self.args.sglang_pp_size):
                     static_ok = 0
-                    reason = "the engine's expert layout is not static (EPLB, redundant experts, a non-trivial init_expert_location, elastic EP, pipeline, MoE data parallel or dwdp > 1)"
+                    reason = "the engine's expert layout is not static (EPLB, redundant experts, a non-trivial init_expert_location, elastic EP, a mismatched PP size, MoE data parallel or dwdp > 1)"
                 moe_tp = group_size // engine_ep if engine_ep and group_size % engine_ep == 0 else 0
                 expert_count = expert_param.shape[0] if expert_param is not None else 0
                 if not moe_tp or expert_count % engine_ep:
@@ -872,6 +937,11 @@ class FSDPTurboUpdateWeight:
                     + (reason if not static_ok else "a non-static layout was detected on another rank")
                 )
             feasible = bool(flags[0].item())
+            if self.args.sglang_pp_size > 1 and not feasible:
+                raise ValueError(
+                    "Kimi PP2 rollout stage ranks must match one training EP group; "
+                    f"full-expert-tensor fallback is disabled ({reason or 'rank layout mismatch'})"
+                )
             if not flags[1].item():
                 if partition_ok == 0:
                     if not moe_tp:
@@ -898,7 +968,7 @@ class FSDPTurboUpdateWeight:
                     # shared moe_ep_rank owns, so every worker receives exactly
                     # its own experts.
                     partition = (
-                        dist.get_rank(group=self._ipc_gather_group) // moe_tp,
+                        self._ipc_stage_slot // moe_tp,
                         engine_ep,
                     )
         self._expert_sync_mode_local = has_expert_stream
@@ -1021,6 +1091,9 @@ class FSDPTurboUpdateWeight:
                     dist.barrier(group=self._ipc_gather_group)
             num_chunks += 1
             del packets, payloads, chunk
+            if self.args.sglang_pp_size > 1:
+                # All EFS peers must stop before gathering the next expert chunk.
+                self._check_errors(error)
         self._check_errors(error)
         return num_chunks
 
@@ -1044,6 +1117,8 @@ class FSDPTurboUpdateWeight:
         # on every rank, and the engines below stay paused-free — failing
         # after pause/begin would strand them inside an open session.
         expert_stream = self._resolve_expert_sync_mode()
+        if self.args.sglang_pp_size > 1 and not expert_stream:
+            raise RuntimeError("Kimi PP2 requires FSDPTurbo routed-expert DTensors")
         self.param_filter.begin(("rollout",), get_gloo_group())
         rank = dist.get_rank()
         timings: dict[str, float] | None = {} if _WSYNC_TIMING else None
@@ -1116,7 +1191,11 @@ class FSDPTurboUpdateWeight:
                             # local to the source node, so a multi-node
                             # engine's other workers could never open them.
                             packets, payloads = self._prepare_chunk_for_engine(
-                                chunk, device, replicated=self._ipc_same_node, timings=timings, stage="dense"
+                                chunk,
+                                device,
+                                replicated=self._ipc_same_node and self._ipc_stage_bounds is None,
+                                timings=timings,
+                                stage="dense",
                             )
                         except Exception as exc:
                             packets, payloads = [], []
@@ -1264,6 +1343,13 @@ class FSDPTurboUpdateWeight:
         if self._ipc_engine is None or self._ipc_gather_group is None:
             return [], []
 
+        if self._ipc_stage_bounds is not None:
+            hf_named_tensors = [
+                (name, tensor)
+                for name, tensor in hf_named_tensors
+                if _kimi_stage_owns_weight(name, self._ipc_stage, self._ipc_stage_bounds)
+            ]
+
         gather_src = self._ipc_gather_src
         is_src = gather_src == dist.get_rank()
 
@@ -1380,20 +1466,25 @@ class FSDPTurboUpdateWeight:
                         serialized_for_bucket.append(tensors[bucket_index])
                         continue
                     if empty_serialized_tensor is None:
-                        empty_data = {
-                            "flattened_tensor": torch.empty(
-                                0, dtype=torch.uint8, device=None if _SYNC_CPU_SHM else device
-                            ),
-                            "metadata": [],
-                        }
-                        long_live_tensors.append(empty_data)
-                        empty_serialized_tensor = _serialize_payload(empty_data)
+                        if self._ipc_stage_bounds is not None:
+                            # An empty PP slot must not open the gather leader's /dev/shm.
+                            empty_serialized_tensor = MultiprocessingSerializer.serialize(None, output_str=True)
+                        else:
+                            empty_data = {
+                                "flattened_tensor": torch.empty(
+                                    0, dtype=torch.uint8, device=None if _SYNC_CPU_SHM else device
+                                ),
+                                "metadata": [],
+                            }
+                            long_live_tensors.append(empty_data)
+                            empty_serialized_tensor = _serialize_payload(empty_data)
                     serialized_for_bucket.append(empty_serialized_tensor)
                 packets.append(serialized_for_bucket)
         return packets, long_live_tensors
 
     def _submit_chunk_to_engine(self, packets: list[list[str]]) -> list[ObjectRef]:
         refs: list[ObjectRef] = []
+        pp_payload = {"payload_hosts": self._ipc_payload_hosts} if self._ipc_payload_hosts is not None else {}
         try:
             for packet in packets:
                 # No inline weight_version: the engine publishes the first
@@ -1405,6 +1496,7 @@ class FSDPTurboUpdateWeight:
                     self._ipc_engine.update_weights_from_tensor.remote(
                         serialized_named_tensors=packet,
                         load_format="flattened_bucket",
+                        **pp_payload,
                     )
                 )
         except Exception:

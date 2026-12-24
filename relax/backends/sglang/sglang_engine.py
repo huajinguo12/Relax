@@ -1197,6 +1197,7 @@ class SGLangEngine(RayActor):
         load_format: str | None = None,
         flush_cache: bool = False,
         weight_version: str | None = None,
+        payload_hosts: list[str] | None = None,
     ):
         """Update model weights from tensor data. The HTTP server will only
         post meta data, and the real weights will be copied directly from GPUs.
@@ -1211,6 +1212,8 @@ class SGLangEngine(RayActor):
         }
         if weight_version is not None:
             payload["weight_version"] = weight_version
+        if payload_hosts is not None:
+            payload["payload_hosts"] = payload_hosts
         return self._make_request(
             "update_weights_from_tensor",
             payload,

@@ -358,12 +358,23 @@ def validate_fsdp_turbo_args(args) -> None:
     if not is_sft:
         if args.rollout_external:
             problems.append("fsdp_turbo RL requires local policy engines; --rollout-external is not supported")
-        if int(getattr(args, "sglang_pp_size", 1) or 1) != 1:
-            problems.append("fsdp_turbo weight synchronization requires --sglang-pp-size 1")
+        pp_size = int(getattr(args, "sglang_pp_size", 1) or 1)
+        if pp_size != 1:
+            ep_size = int(getattr(args, "sglang_ep_size", None) or getattr(args, "sglang_expert_parallel_size", 1))
+            if (
+                pp_size != 2
+                or ep_size != 128
+                or args.rollout_num_gpus_per_engine != 256
+                or args.rollout_num_gpus != 512
+                or args.num_gpus_per_node != 16
+                or getattr(args, "use_shard_p2p_weight_sync", False)
+            ):
+                problems.append(
+                    "fsdp_turbo PP2 synchronization requires two colocated TP128/EP128 engines "
+                    "on 512 NPUs, without Shard P2P"
+                )
         if int(getattr(args, "sglang_dp_size", 1) or 1) != 1:
             problems.append("fsdp_turbo weight synchronization requires --sglang-dp-size 1")
-        # Engine-level DP/PP stay rejected; attention-DP (--sglang-attn-dp-size)
-        # is supported by the sync paths.
         rows = int(args.rollout_batch_size or 0) * int(args.n_samples_per_prompt or 1)
         if rows != int(args.global_batch_size or rows):
             problems.append(
