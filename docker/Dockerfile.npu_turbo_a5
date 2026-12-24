@@ -1,0 +1,275 @@
+# Ascend 950DT / A5: CANN base -> training stack -> Relax runtime.                                                                   
+# Build from the Relax repository root:                                                                                              
+#   docker build -f docker/Dockerfile.npu_turbo_a5 -t relax:npu-turbo-a5 .                                                           
+# Runtime-tested pins come from rl-relax-ascend-hjg-qwen4.                                                                           
+# Keep A5 patches separate from Dockerfile.npu_turbo (A3).                                                                           
+ARG HTTP_PROXY                                                                                                                       
+ARG HTTPS_PROXY                                                                                                                      
+ARG NO_PROXY                                                                                                                         
+ARG BASE_IMAGE=quay.nju.edu.cn/ascend/cann:9.2.0-950-ubuntu22.04-py3.12                                                              
+FROM ${BASE_IMAGE} AS base                                                                                                           
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]                                                                                          
+ARG HTTP_PROXY                                                                                                                       
+ARG HTTPS_PROXY                                                                                                                      
+ARG NO_PROXY                                                                                                                         
+ARG PIP_INDEX_URL=https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple                                                               
+ENV http_proxy=${HTTP_PROXY} https_proxy=${HTTPS_PROXY} no_proxy=${NO_PROXY} \                                                       
+    HTTP_PROXY=${HTTP_PROXY} HTTPS_PROXY=${HTTPS_PROXY} NO_PROXY=${NO_PROXY}                                                         
+WORKDIR /root                                                                                                                        
+                                                                                                                                     
+RUN if [ -n "$HTTP_PROXY" ]; then \                                                                                                  
+      printf 'Acquire::http::Proxy "%s";\n' "$HTTP_PROXY" > /etc/apt/apt.conf.d/99proxy; \                                           
+    fi && \                                                                                                                          
+    DEBIAN_FRONTEND=noninteractive apt-get update && \                                                                               
+    apt-get install -y --no-install-recommends \                                                                                     
+        gcc g++ cmake libnuma-dev wget git curl jq vim build-essential patchelf \                                                    
+        tmux net-tools htop nano iputils-ping autoconf automake libatlas-base-dev \                                                  
+        libgoogle-glog-dev libbz2-dev libc-ares2 libleveldb-dev liblmdb-dev \                                                        
+        libprotobuf-dev libsnappy-dev libtool nasm protobuf-compiler pkg-config \                                                    
+        unzip zstd sox libsndfile1 libpng-dev libhdf5-dev gfortran rapidjson-dev \                                                   
+        ninja-build libedit-dev rsync gawk clang-15 lld-15 ccache zlib1g-dev && \                                                    
+    apt-get clean && rm -rf /var/lib/apt/lists/*                                                                                     
+RUN update-alternatives --install /usr/bin/clang clang /usr/bin/clang-15 100 && \                                                    
+    update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-15 100 && \                                              
+    update-alternatives --install /usr/bin/lld lld /usr/bin/lld-15 100 && \                                                          
+    update-alternatives --install /usr/bin/ld.lld ld.lld /usr/bin/ld.lld-15 100                                                      
+RUN pip config set global.index-url "${PIP_INDEX_URL}" && \                                                                          
+    git config --global http.postBuffer 2147483648 && \                                                                              
+    git config --global user.email "build@example.com" && \                                                                          
+    git config --global user.name "Relax A5 build"                                                                                   
+                                                                                                                                     
+FROM base AS train                                                                                                                   
+ARG SOC_VERSION=Ascend950DT_9582                                                                                                     
+ARG SOC_VERSION_FOR_SGL_BUILD=Ascend950DT_9582                                                                                       
+ARG SOC_VERSION_FOR_DEEPEP_BUILD=Ascend950                                                                                           
+ARG NATIVE_BUILD_JOBS=24                                                                                                             
+ARG PIP_INDEX_URL=https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple                                                               
+ARG PIP_DEPENDENCY_INDEX_URL=${PIP_INDEX_URL}                                                                                        
+ENV SOC_VERSION=${SOC_VERSION} \                                                                                                     
+    SOC_VERSION_FOR_SGL_BUILD=${SOC_VERSION_FOR_SGL_BUILD} \                                                                         
+    SOC_VERSION_FOR_DEEPEP_BUILD=${SOC_VERSION_FOR_DEEPEP_BUILD} \                                                                   
+    PIP_INDEX_URL=${PIP_DEPENDENCY_INDEX_URL} \                                                                                      
+    MAX_JOBS=${NATIVE_BUILD_JOBS}                                                                                                    
+WORKDIR /root                                                                                                                        
+                                                                                                                                     
+# PyTorch and torch_npu, using the 2.9.0 A5 stack from the reference recipe.                                                         
+RUN python3 -m pip install --upgrade pip packaging setuptools==80.10.2 wheel && \                                                    
+    if [ "$(uname -m)" = "aarch64" ]; then \                                                                                         
+        python3 -m pip install torch==2.9.0 torchvision==0.24.0; \                                                                   
+    else \                                                                                                                           
+        python3 -m pip install --index-url https://download.pytorch.org/whl/cpu \                                                    
+            torch==2.9.0+cpu torchvision==0.24.0+cpu; \                                                                              
+    fi && \                                                                                                                          
+    python3 -m pip install numpy==1.26.4 pyyaml                                                                                      
+ARG TORCH_NPU_COMMIT=v26.0.1-pytorch2.9.0                                                                                            
+ARG TORCH_NPU_CHERRY_PICK=f495de675bce38a2fa21edbf067b73d2a5f26733                                                                   
+RUN git clone https://gitcode.com/Ascend/pytorch.git /root/pytorch && \                                                              
+    cd /root/pytorch && git checkout "${TORCH_NPU_COMMIT}" && \                                                                      
+    git cherry-pick -n "${TORCH_NPU_CHERRY_PICK}" && \                                                                               
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \                                                                          
+    bash ci/build.sh --python=3.12 && \                                                                                              
+    python3 -m pip install --no-deps dist/torch_npu*.whl && \                                                                        
+    rm -rf /root/pytorch                                                                                                             
+# Avoid conflicting CANN and torch_npu ACL graph error-code headers.                                                                 
+RUN python3 -c "import site,pathlib; p=pathlib.Path(site.getsitepackages()[0])/'torch_npu/include/third_party/acl/inc/graph/ge_error_codes.h'; p.write_text(p.read_text().replace('INC_EXTERNAL_GRAPH_GE_ERROR_CODES_H_', 'INC_EXTERNAL_GRAPH_ERROR_CODES_H_'))"                                                                                                                                               
+                                                                                                                                     
+# Only source patches and dependency pins are copied from the build context.                                                         
+COPY docker/npu_patch/fsdp_turbo_a5/ /opt/relax-a5/                                                                                  
+RUN cd /opt/relax-a5 && sha256sum -c SHA256SUMS && \                                                                                 
+    python3 -m pip install pybind11 'cmake>=3.20,<4' ninja pyelftools==0.33 blake3==1.0.12 && \                                      
+    python3 -m pip install tensordict==0.10.0 pyvers==0.1.0 --no-deps                                                                
+                                                                                                                                     
+# Build both distributions from their official 3.6.0 source revisions. The                                                           
+# Ascend release contains the patched Triton runtime and the NPU backend.                                                            
+# Build AscendNPU-IR from its pinned submodule to generate BishengIR and A5                                                          
+# device compiler binaries. No prebuilt Triton/operator wheel is required.                                                           
+ARG TRITON_COMMIT=7c56a5e40f7fd928dfd5c72902d5def0097db73a                                                                           
+ARG TRITON_ASCEND_COMMIT=97e8a2be1e46817c359f55c0e6464e49480d0b1f                                                                    
+RUN git init /root/triton && cd /root/triton && \                                                                                    
+    git remote add origin https://github.com/triton-lang/triton.git && \                                                             
+    git fetch --depth 1 origin "${TRITON_COMMIT}" && \                                                                               
+    git checkout -b release/a5-3.6.0 FETCH_HEAD && \                                                                                 
+    TRITON_BUILD_PROTON=OFF TRITON_BUILD_WITH_CLANG_LLD=true \                                                                       
+    TRITON_APPEND_CMAKE_ARGS=-DTRITON_BUILD_UT=OFF \                                                                                 
+    python3 -m pip wheel --no-deps --no-build-isolation . -w /tmp/triton-wheels && \                                                 
+    python3 -m pip install --no-deps /tmp/triton-wheels/triton-3.6.0-*.whl && \                                                      
+    rm -rf /root/triton /tmp/triton-wheels                                                                                           
+RUN git config --global http.version HTTP/1.1 && \
+    git config --global http.lowSpeedLimit 1000 && \
+    git config --global http.lowSpeedTime 120 && \
+    git config --global http.sslverify false && \
+    git config --global https.sslverify false && \
+    git init /root/triton-ascend && cd /root/triton-ascend && \                                                                      
+    git remote add origin https://github.com/triton-lang/triton-ascend.git && \                                                      
+    git fetch --depth 1 origin "${TRITON_ASCEND_COMMIT}" && \                                                                        
+    git checkout --detach FETCH_HEAD && \                                                                                            
+    git apply --check /opt/relax-a5/triton-ascend-local-build.patch && \                                                             
+    git apply /opt/relax-a5/triton-ascend-local-build.patch && \                                                                     
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \                                                                          
+    source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh && \                                                  
+    IS_MANYLINUX=TRUE TRITON_ASCEND_SKIP_AUDITWHEEL=1 \                                                                              
+    TRITON_BUILD_NPUIR=ON TRITON_BUILD_TD=OFF TRITON_BUILD_PROTON=OFF \                                                              
+    TRITON_BUILD_WITH_CCACHE=true TRITON_BUILD_WITH_CLANG_LLD=true \                                                                 
+    TRITON_WHEEL_NAME=triton-ascend TRITON_APPEND_CMAKE_ARGS=-DTRITON_BUILD_UT=OFF \                                                 
+    python3 setup.py bdist_wheel && \                                                                                                
+    python3 -m pip install --no-deps dist/triton_ascend-3.6.0-*.whl && \                                                             
+    rm -rf /root/triton-ascend                                                                                                       
+RUN printf 'torch==2.9.0\ntorchvision==0.24.0\ntorch-npu==2.9.0.post4+git22891d9\ntriton==3.6.0\ntriton-ascend==3.6.0\nnumpy==1.26.4\n' > /tmp/a5-constraints.txt
+ENV PIP_CONSTRAINT=/tmp/a5-constraints.txt                                                                                           
+                                                                                                                                     
+ARG TRANSFERQUEUE_COMMIT=9784ad0d8a5f0db93ff8326379ab2a6d06e640a0                                                                    
+RUN python3 -m pip install --no-deps --no-build-isolation \                                                                          
+    "transferqueue @ git+https://github.com/redai-studio/TransferQueue.git@${TRANSFERQUEUE_COMMIT}"                                  
+                                                                                                                                     
+# Training stack. Pin the parents of the runtime container's local baseline                                                          
+# commits; patches carry the runtime source only, without compiled .so files.                                                        
+ARG MINDSPEED_COMMIT=e4772499f7eb9fa9a68919dd1eaddef00e915b2d                                                                        
+ARG MEGATRON_COMMIT=55ac7082517c3878ae653c07c09c534b8aed49f6                                                                         
+ARG MEGATRON_BRIDGE_COMMIT=9c9dd848966322fc3ed7706747ec13219ef49dda                                                                  
+ARG MINDSPEED_OPS_COMMIT=33ac80f7aff18ce685770cd5fa8ef0164b73063b                                                                    
+ARG MINDSPEED_BRIDGE_COMMIT=ee7bef60922e79c37cbc99c330a1578347ce87e1                                                                 
+RUN git clone https://gitcode.com/ascend/MindSpeed.git /root/MindSpeed && \                                                          
+    git clone https://github.com/NVIDIA/Megatron-LM.git /root/Megatron-LM && \                                                       
+    git clone https://github.com/NVIDIA-NeMo/Megatron-Bridge.git /root/Megatron-Bridge && \                                          
+    git clone https://gitcode.com/ascend/MindSpeed-Ops.git /root/MindSpeed-Ops && \                                                  
+    git clone https://gitcode.com/ascend/MindSpeed-Bridge.git /root/MindSpeed-Bridge && \                                            
+    git -C /root/MindSpeed checkout "${MINDSPEED_COMMIT}" && \                                                                       
+    git -C /root/Megatron-LM checkout "${MEGATRON_COMMIT}" && \                                                                      
+    git -C /root/Megatron-Bridge checkout "${MEGATRON_BRIDGE_COMMIT}" && \                                                           
+    git -C /root/MindSpeed-Ops checkout "${MINDSPEED_OPS_COMMIT}" && \                                                               
+    git -C /root/MindSpeed-Bridge checkout "${MINDSPEED_BRIDGE_COMMIT}"                                                              
+RUN set -e; patches=/opt/relax-a5; \                                                                                                 
+    cd /root/MindSpeed && git apply --check "$patches/mindspeed.patch" && git apply "$patches/mindspeed.patch" && \                  
+    cd /root/Megatron-LM && git apply --check "$patches/megatron.patch" && git apply "$patches/megatron.patch" && \                  
+    cd /root/Megatron-Bridge && git apply --check "$patches/megatron-bridge.patch" && git apply "$patches/megatron-bridge.patch" && \
+    cd /root/MindSpeed-Ops && git apply --check "$patches/mindspeed-ops.patch" && git apply "$patches/mindspeed-ops.patch" && \      
+    cd /root/MindSpeed-Bridge && git apply --check "$patches/mindspeed-bridge.patch" && git apply "$patches/mindspeed-bridge.patch"  
+RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \                                                                          
+    source /usr/local/Ascend/nnal/atb/set_env.sh && \                                                                                
+    python3 -m pip install pybind11 ninja six regex decorator attrs psutil pyyaml protobuf \                                         
+        einops scipy sentencepiece pytest pytest-mock gpytorch pandas scikit-learn SQLAlchemy pydantic \                             
+        megatron-energon transformers==5.19.0 qwen_vl_utils tensorboard omegaconf \                                                  
+        flash-linear-attention hydra-core coverage nvidia-modelopt nvidia-resiliency-ext accelerate datasets && \                    
+    python3 -m pip install -e /root/Megatron-LM --no-build-isolation && \                                                            
+    python3 -m pip install -e /root/MindSpeed --no-deps && \                                                                         
+    python3 -m pip install -e /root/MindSpeed-Ops --no-build-isolation --no-deps && \                                                
+    python3 -m pip install -e /root/MindSpeed-Bridge --no-deps                                                                       
+                                                                                                                                     
+# SGLang Qwen4 integration: pinned upstream PR #55182 and runtime patch.                                                             
+# Runtime source only: no CI, benchmark, unit-test or temporary build patches.                                                       
+ARG SGLANG_SOURCE_COMMIT=0fb274ffb3492ffb2ea3acd1ffe60aa79d0a35f8                                                                    
+RUN git init /root/sglang && cd /root/sglang && \                                                                                    
+    git remote add origin https://github.com/sgl-project/sglang.git && \                                                             
+    git fetch --depth 1 origin "${SGLANG_SOURCE_COMMIT}" && \                                                                        
+    git checkout --detach FETCH_HEAD && \                                                                                            
+    git apply --check /opt/relax-a5/sglang-qwen4.patch && \                                                                          
+    git apply /opt/relax-a5/sglang-qwen4.patch && \                                                                                  
+    cp README.md LICENSE python/ && \                                                                                                
+    python3 -m pip install 'setuptools-scm>=8.0' && \                                                                                
+    python3 -m pip install -r /opt/relax-a5/sglang-runtime-requirements.txt && \                                                     
+    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG=0.5.22 SGLANG_BUILD_RUST_EXTS=none \                                                   
+        python3 -m pip install -e python --no-deps --no-build-isolation                                                              
+                                                                                                                                     
+# Memory-saver and DeepEP use their original A5 build source. Build only                                                             
+# these targets; the obsolete Qwen3.8 kernel patches and tests are omitted.                                                          
+ARG SGL_KERNEL_NATIVE_COMMIT=0234a271453bb55eb395aa471ace1e815513e92a                                                                
+RUN git clone https://github.com/sgl-project/sgl-kernel-npu.git /root/sgl-kernel-npu && \                                            
+    cd /root/sgl-kernel-npu && git checkout "${SGL_KERNEL_NATIVE_COMMIT}" && \                                                       
+    git apply --check /opt/relax-a5/torch-memory-saver.patch && \                                                                    
+    git apply /opt/relax-a5/torch-memory-saver.patch && \                                                                            
+    git submodule update --init third_party/catlass third_party/pto-isa && \                                                         
+    source /usr/local/Ascend/cann/set_env.sh && \                                                                                    
+    CMAKE_BUILD_PARALLEL_LEVEL="${NATIVE_BUILD_JOBS}" bash build.sh -a memory-saver && \                                             
+    CMAKE_BUILD_PARALLEL_LEVEL="${NATIVE_BUILD_JOBS}" bash build.sh -a deepep "${SOC_VERSION_FOR_DEEPEP_BUILD}" && \                 
+    python3 -m pip install --no-deps output/*.whl && \                                                                               
+    rm -rf /root/sgl-kernel-npu                                                                                                      
+# Build Qwen4 kernels from PR #1134 using the verified arch35/3510 command.                                                          
+# The installed kernel wheel originated from this source and repo-owned ops.                                                         
+ARG SGL_KERNEL_QWEN4_COMMIT=1a76e283ad8add3e9acbad2da27b3ad6aa657bd1                                                                 
+RUN git init /root/sgl-kernel-qwen4 && cd /root/sgl-kernel-qwen4 && \                                                                
+    git remote add origin https://github.com/sgl-project/sgl-kernel-npu.git && \                                                     
+    git fetch --depth 1 origin "${SGL_KERNEL_QWEN4_COMMIT}" && \                                                                     
+    git checkout --detach FETCH_HEAD && \                                                                                            
+    git apply --check /opt/relax-a5/sgl-kernel-hc.patch && \                                                                         
+    git apply /opt/relax-a5/sgl-kernel-hc.patch && \                                                                                 
+    source /usr/local/Ascend/cann/set_env.sh && \                                                                                    
+    python3 setup.py --arch-version 3510 --ops all --without-third-party --jobs "${NATIVE_BUILD_JOBS}" && \                          
+    python3 -m pip install --no-deps --force-reinstall output/sgl_kernel_npu-2026.11.0.post4-*.whl && \                              
+    rm -rf /root/sgl-kernel-qwen4                                                                                                    
+# AscendC FLA v26.9.1 for A5; the custom OPP must also be installed.                                                                 
+ARG FLA_NPU_COMMIT=b8b93c373d63cbcd32a6aa18ad20fbcd3617ea03                                                                          
+RUN echo "180.163.142.27 file-cdn.gitcode.com" >> /etc/hosts && \
+    git clone https://github.com/flashserve/flash-linear-attention-npu.git /root/flash-linear-attention-npu && \                     
+    cd /root/flash-linear-attention-npu && git checkout "${FLA_NPU_COMMIT}" && \                                                     
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \                                                                          
+    source /usr/local/Ascend/nnal/atb/set_env.sh && \                                                                                
+    python3 -m pip install -r requirements.txt && \                                                                                  
+    FLA_NPU_SOC=ascend950 python3 -m pip wheel --no-build-isolation --no-deps . -w dist && \                                         
+    python3 -m pip install --no-deps dist/flash_linear_attention_npu_a5-*.whl && \                                                   
+    python3 -m fla_npu.install_opp --install-path "$ASCEND_OPP_PATH" --force                                                         
+                                                                                                                                     
+# Optional R3 router build, matching A3. Default keeps the tested stock router.                                                      
+FROM base AS router_builder                                                                                                          
+ARG ENABLE_R3_ROUTER=0                                                                                                               
+                                                                                                                                     
+ARG ROUTER_RUST_VERSION=1.97.1                                                                                                       
+# Override these build args when CI requires an approved Rust mirror.                                                                
+ARG RUSTUP_DIST_SERVER=https://static.rust-lang.org                                                                                  
+ARG RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup                                                                           
+ARG ROUTER_RUSTUP_INIT_URL=https://sh.rustup.rs                                                                                      
+ARG ROUTER_BUILD_JOBS=16                                                                                                             
+ENV PATH=/root/.cargo/bin:${PATH} \                                                                                                  
+    CARGO_BUILD_JOBS=${ROUTER_BUILD_JOBS} \                                                                                          
+    CARGO_PROFILE_RELEASE_LTO=false \                                                                                                
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16                                                                                           
+RUN if [ "$ENABLE_R3_ROUTER" != 1 ]; then mkdir -p /opt/router-wheels; exit 0; fi; apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl git libssl-dev pkg-config protobuf-compiler && \                                        
+    rm -rf /var/lib/apt/lists/* && \                                                                                                 
+    curl --proto '=https' --tlsv1.2 --fail --location --retry 3 --retry-all-errors \                                                 
+        --connect-timeout 30 --max-time 300 "$ROUTER_RUSTUP_INIT_URL" -o /tmp/rustup-init.sh && \                                    
+    (for attempt in 1 2 3; do \                                                                                                      
+        if sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "${ROUTER_RUST_VERSION}"; then \                          
+            exit 0; \                                                                                                                
+        fi; \                                                                                                                        
+        if [ "$attempt" -eq 3 ]; then exit 1; fi; \                                                                                  
+        sleep 5; \                                                                                                                   
+    done) && \                                                                                                                       
+    python3 -m pip install --no-cache-dir "maturin==1.9.6"                                                                           
+COPY docker/patch/sglang-router /tmp/router-patch                                                                                    
+COPY docker/scripts/build_sglang_router.sh /tmp/build_sglang_router.sh                                                               
+RUN if [ "$ENABLE_R3_ROUTER" = 1 ]; then bash /tmp/build_sglang_router.sh /tmp/router-patch /opt/router-wheels; fi                   
+                                                                                                                                     
+FROM train AS relax                                                                                                                  
+ARG ENABLE_R3_ROUTER=0                                                                                                               
+WORKDIR /root                                                                                                                        
+COPY requirements.txt /tmp/requirements.txt                                                                                          
+RUN python3 -m pip install -r /tmp/requirements.txt --no-cache-dir && \                                                              
+    python3 -m pip install ray==2.55.1 protobuf==6.33.6 fastokens==0.3.1 sglang-router==0.3.2                                        
+                                                                                                                                     
+# The current Qwen4-35B compatible FSDPTurbo implementation, including GDN,                                                          
+# PLE, QSA, grouped matmul, vocabulary-parallel fixes and Triton driver selection.                                                   
+ARG FSDPTURBO_COMMIT=8f2bada2058615266f3b84039e3d12ca8a199d18                                                                        
+RUN git clone https://gitcode.com/Ascend/FSDPTurbo.git /root/FSDPTurbo && \                                                          
+    cd /root/FSDPTurbo && git checkout "${FSDPTURBO_COMMIT}" && \                                                                    
+    git apply --check /opt/relax-a5/fsdpturbo.patch && \                                                                             
+    git apply /opt/relax-a5/fsdpturbo.patch && \                                                                                     
+    python3 -m pip install -e . --no-deps --no-build-isolation                                                                       
+                                                                                                                                     
+# Final pins from the working runtime, after all dependency resolution.                                                              
+RUN python3 -m pip install --no-cache-dir --no-deps --force-reinstall \                                                              
+        transformers==5.19.0 huggingface-hub==1.33.0 protobuf==6.33.6 \                                                              
+        grpcio-health-checking==1.76.0 grpcio-reflection==1.76.0                                                                     
+                                                                                                                                     
+COPY --from=router_builder /opt/router-wheels/ /tmp/router-wheels/                                                                   
+RUN if [ "$ENABLE_R3_ROUTER" = 1 ]; then python3 -m pip install --no-deps --force-reinstall /tmp/router-wheels/*.whl; fi             
+                                                                                                                                     
+# Validate package versions and Python syntax without a mounted NPU driver.                                                          
+RUN python3 -c 'import importlib.metadata as m; expected={"torch":"2.9.0","torch_npu":"2.9.0.post4+git22891d9","triton":"3.6.0","triton_ascend":"3.6.0","sgl_kernel_npu":"2026.11.0.post4","transformers":"5.19.0","ray":"2.55.1","sglang":"0.5.22"}; actual={k:m.version(k) for k in expected}; assert actual==expected,actual; print(actual)' && \                                                           
+    python3 -m py_compile /root/FSDPTurbo/fsdp_turbo/utils/device.py \                                                               
+        /root/MindSpeed-Ops/mindspeed_ops/api/triton/utils.py \                                                                      
+        /root/sglang/python/sglang/srt/models/qwen4_exp.py && \                                                                      
+    python3 -m pip cache purge                                                                                                       
+                                                                                                                                     
+ENV FSDPTURBO_DIR=/root/FSDPTurbo SGLANG_DIR=/root/sglang                                                                            
+ENTRYPOINT ["/bin/bash", "-c", "set -e; source /usr/local/Ascend/ascend-toolkit/set_env.sh; source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh; source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=${ATB_CXX_ABI:-1}; exec \"$@\"", "--"]                                                                                                                                          
+CMD ["/bin/bash"]
