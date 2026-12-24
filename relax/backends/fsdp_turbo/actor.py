@@ -152,8 +152,13 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         prepare_model_maybe_update_args(args)
         turbo_config = load_turbo_config(args.turbo_config)
         self.hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
+        from .kimi_k31 import is_kimi_k31
+
+        self._kimi_sft = is_kimi_k31(self.hf_config)
         # Qwen4-Exp supports Ulysses CP for SFT and packed GRPO.
-        validate_turbo_config(turbo_config, allow_cp=is_sft_mode(args), native_cp=_is_qwen4_exp(self.hf_config))
+        validate_turbo_config(
+            turbo_config, allow_cp=is_sft_mode(args), native_cp=_is_qwen4_exp(self.hf_config) or self._kimi_sft
+        )
 
         tq.init(args.tq_config)
         self.data_system_client = tq.get_client()
@@ -163,7 +168,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         self.turbo = build_turbo_model(args, turbo_config, self.hf_config)
         self._sft_options = get_sft_model_options(self.turbo.model)
         self._use_document_packing = turbo_config.relax_performance.use_packing
-        if self._use_document_packing:
+        if self._use_document_packing and not self._kimi_sft:
             if not is_sft_mode(args) and args.rollout_temperature != 1.0:
                 import inspect
 
@@ -243,7 +248,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 mbs=1,
                 limit=args.max_tokens_per_gpu,
                 cp=cp,
-                ratio=int(self.turbo.model.config.text_config.indexer_compress_ratio),
+                ratio=(1 if self._kimi_sft else int(self.turbo.model.config.text_config.indexer_compress_ratio)),
             )
             if not args.max_tokens_per_gpu or args.max_tokens_per_gpu <= 0:
                 raise ValueError("RL document packing requires a positive max_tokens_per_gpu")
@@ -324,7 +329,16 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         optimizer_config = turbo_config.optimizer
         from .performance_config import optimizer_options
 
-        if self._sft_options.megatron_weight_decay:
+        if self._kimi_sft:
+            from fsdp_turbo.training.factories.optimizer_factory import create_optimizer
+
+            self.optimizer = create_optimizer(
+                self.turbo,
+                config=optimizer_config,
+                ep_size=turbo_config.distributed.expert_parallel_size,
+                dram_pool=turbo_config.dram_pool,
+            )
+        elif self._sft_options.megatron_weight_decay:
             optimizer_params, group_stats = build_megatron_decay_param_groups(
                 self.turbo,
                 weight_decay=optimizer_config.weight_decay,
@@ -485,6 +499,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 broadcast_pp=False,
                 per_rank_fetch=True,
                 synchronize_per_rank_fetch=False,
+                post_process=not self._kimi_sft,
             )
             if (
                 rollout_data is not None
@@ -639,7 +654,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                     micro_batch_size,
                     max_tokens,
                     int(self.turbo.config.distributed.ulysses_parallel_size),
-                    int(self.turbo.model.config.text_config.indexer_compress_ratio),
+                    (1 if self._kimi_sft else int(self.turbo.model.config.text_config.indexer_compress_ratio)),
                 )
                 if self._rl_train_packing is not None and len(plans) != 1:
                     raise ValueError("Turbo RL requires one optimizer batch per rollout")
@@ -661,7 +676,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 if not max_tokens:
                     raise ValueError("Document packing requires a positive token budget")
                 cp = int(self.turbo.config.distributed.ulysses_parallel_size)
-                ratio = int(self.turbo.model.config.text_config.indexer_compress_ratio)
+                ratio = (1 if self._kimi_sft else int(self.turbo.model.config.text_config.indexer_compress_ratio))
                 microbatches = document_packs(lengths, max_tokens, cp, ratio)
             except ValueError as error:
                 packing_error = str(error)
@@ -793,6 +808,11 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 max_norm=self.turbo.config.optimizer.clip_grad or None,
                 norm_type=self.turbo.config.optimizer.clip_grad_norm_type,
                 group=None,
+                **(
+                    {"keep_on_device": self.turbo.config.optimizer.clip_grad_keep_on_device}
+                    if self._kimi_sft
+                    else {}
+                ),
             )
             grad_norm_value = float(grad_norm) if grad_norm is not None else 0.0
             finite = torch.tensor([int(math.isfinite(grad_norm_value))], dtype=torch.int32)
@@ -806,9 +826,12 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             self.optimizer.zero_grad()
             metrics["grad_norm"] = grad_norm_value
             metrics["optimizer_step_skipped"] = float(not bool(finite.item()))
-        swap_manager = getattr(getattr(self, "turbo", None), "swap_manager", None)
-        if swap_manager is not None:
-            swap_manager.step_end()
+        if self._kimi_sft:
+            self.turbo.on_step_end()
+        else:
+            swap_manager = getattr(getattr(self, "turbo", None), "swap_manager", None)
+            if swap_manager is not None:
+                swap_manager.step_end()
         metrics["lr"] = float(self.optimizer.param_groups[0]["lr"])
 
         # Exclude checkpoint, weight sync, and eval from actor_train.

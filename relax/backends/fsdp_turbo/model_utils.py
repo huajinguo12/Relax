@@ -1307,6 +1307,10 @@ def sft_microbatch_loss(
     Positive ``mtp_loss_scaling`` adds the CP-aware MTP loss stashed by the
     patched forward.
     """
+    if getattr(getattr(model, "model", None), "_relax_kimi_sft", False):
+        from .kimi_packed_sft import kimi_packed_loss
+
+        return kimi_packed_loss(model, rollout_data, microbatch, device, per_token_loss, step_token_count)
     performance = getattr(getattr(model, "config", None), "relax_performance", None)
     if len(microbatch) > 1 and getattr(performance, "use_packing", False):
         from .packed_sft import packed_sft_loss
@@ -2861,6 +2865,10 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Modu
         }
         torch_dtype = dtype_map.get(str(raw_dtype).lower(), torch.bfloat16)
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
+    from .kimi_k31 import is_kimi_k31, build_kimi_turbo
+
+    if is_kimi_k31(hf_config):
+        return build_kimi_turbo(args, turbo_config, torch_dtype)
     if is_glm5_next(hf_config):
         turbo = build_glm5_next_turbo(args, turbo_config, torch_dtype)
     elif _is_qwen4_exp(hf_config):
