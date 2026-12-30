@@ -15,7 +15,7 @@ import re
 import types
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -2254,8 +2254,2312 @@ def _copy_kimi_experts(
             target.copy_(weight.T)
 
 
+_KIMI_DTYPE_TO_CODE: dict[torch.dtype, int] = {
+    torch.bfloat16: 1,
+    torch.float32: 2,
+    torch.float16: 3,
+    torch.float64: 4,
+    torch.int64: 5,
+    torch.int32: 6,
+    torch.int16: 7,
+    torch.int8: 8,
+    torch.uint8: 9,
+    torch.bool: 10,
+}
+_KIMI_CODE_TO_DTYPE: dict[int, torch.dtype] = {code: dt for dt, code in _KIMI_DTYPE_TO_CODE.items()}
+_KIMI_ST_DTYPE_MAP: dict[str, torch.dtype] = {
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "F64": torch.float64,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+}
+_KIMI_NON_MEMBER_SUBGROUP = object()
+_KIMI_GLOO_SUBGROUP_CACHE: dict[tuple[int, ...], Any] = {}
+_KIMI_GLOO_CACHE_WORLD_REF: Any = None
+_KIMI_GLOO_CACHE_WORLD_KEY: tuple[Any, ...] | None = None
+_KIMI_LAST_LOAD_STATS: dict[str, Any] = {}
+
+
+def _kimi_clamp_int(val: int, lo: int, hi: int) -> int:
+    return max(lo, min(hi, int(val)))
+
+
+def _kimi_parse_local_world_size(world_size: int) -> int:
+    """Strictly parse and validate ``LOCAL_WORLD_SIZE`` without silent
+    correction."""
+    raw = os.environ.get("LOCAL_WORLD_SIZE")
+    if raw is None or not raw.strip():
+        return 1
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid LOCAL_WORLD_SIZE={raw!r}: expected a positive integer") from exc
+    if val <= 0:
+        raise ValueError(f"Invalid LOCAL_WORLD_SIZE={val}: must be >= 1")
+    if val > world_size:
+        raise ValueError(f"Invalid LOCAL_WORLD_SIZE={val}: exceeds world_size={world_size}")
+    if world_size % val != 0:
+        raise ValueError(f"Invalid LOCAL_WORLD_SIZE={val}: must evenly divide world_size={world_size}")
+    return val
+
+
+def _kimi_current_world_pg_and_key(world_size: int, world_rank: int) -> tuple[Any, tuple[Any, ...]]:
+    c10d = getattr(dist, "distributed_c10d", None)
+    world_obj = getattr(c10d, "_world", None) if c10d is not None else None
+    default_pg = getattr(world_obj, "default_pg", None) if world_obj is not None else None
+    pg_obj = default_pg if default_pg is not None else getattr(dist.group, "WORLD", None)
+    gname = getattr(pg_obj, "group_name", None)
+    return pg_obj, (id(pg_obj), gname, int(world_size), int(world_rank))
+
+
+def _kimi_sync_gloo_cache_lifecycle(world_size: int, world_rank: int) -> None:
+    """Bind ``_KIMI_GLOO_SUBGROUP_CACHE`` strictly to the active WORLD
+    ProcessGroup lifecycle."""
+    global _KIMI_GLOO_CACHE_WORLD_REF, _KIMI_GLOO_CACHE_WORLD_KEY
+    import weakref
+
+    pg_obj, cur_key = _kimi_current_world_pg_and_key(world_size, world_rank)
+    stale = _KIMI_GLOO_CACHE_WORLD_KEY != cur_key
+    if not stale and _KIMI_GLOO_CACHE_WORLD_REF is not None:
+        if _KIMI_GLOO_CACHE_WORLD_REF() is not pg_obj:
+            stale = True
+    if stale:
+        _KIMI_GLOO_SUBGROUP_CACHE.clear()
+        _KIMI_GLOO_CACHE_WORLD_KEY = cur_key
+        try:
+            _KIMI_GLOO_CACHE_WORLD_REF = weakref.ref(pg_obj) if pg_obj is not None else None
+        except TypeError:
+            _KIMI_GLOO_CACHE_WORLD_REF = None
+
+
+def _kimi_cached_gloo_entry_valid(ranks_tuple: tuple[int, ...], world_rank: int) -> bool:
+    if ranks_tuple not in _KIMI_GLOO_SUBGROUP_CACHE:
+        return False
+    entry = _KIMI_GLOO_SUBGROUP_CACHE[ranks_tuple]
+    if entry is _KIMI_NON_MEMBER_SUBGROUP:
+        return world_rank not in ranks_tuple
+    if world_rank not in ranks_tuple:
+        return False
+    c10d = getattr(dist, "distributed_c10d", None)
+    world_obj = getattr(c10d, "_world", None) if c10d is not None else None
+    pg_map = getattr(world_obj, "pg_map", None) if world_obj is not None else None
+    if pg_map and isinstance(entry, dist.ProcessGroup):
+        return entry in pg_map
+    return True
+
+
+def _kimi_get_world_gloo_group() -> dist.ProcessGroup | None:
+    if not dist.is_initialized():
+        return None
+    try:
+        from relax.utils.distributed_utils import get_gloo_group
+
+        return get_gloo_group()
+    except Exception:
+        pass
+    if str(dist.get_backend(dist.group.WORLD)).lower() == "gloo":
+        return dist.group.WORLD
+    return None
+
+
+def _kimi_get_ctrl_group(fallback_group: dist.ProcessGroup | None = None) -> dist.ProcessGroup:
+    gloo = _kimi_get_world_gloo_group()
+    if gloo is not None:
+        return gloo
+    return fallback_group if fallback_group is not None else dist.group.WORLD
+
+
+def _kimi_comm_device_for_group(group: dist.ProcessGroup) -> torch.device:
+    backend = str(dist.get_backend(group)).lower()
+    if backend == "gloo":
+        return torch.device("cpu")
+    return make_current_torch_device()
+
+
+def _kimi_cleanup_comm_device(device: torch.device | None) -> None:
+    if device is None or device.type == "cpu":
+        return
+    dev_mod = getattr(torch, device.type, None)
+    if dev_mod is not None:
+        if hasattr(dev_mod, "synchronize"):
+            dev_mod.synchronize()
+        if hasattr(dev_mod, "empty_cache"):
+            dev_mod.empty_cache()
+
+
+def _kimi_group_ranks_tuple(group: dist.ProcessGroup) -> tuple[int, ...]:
+    return tuple(int(r) for r in dist.get_process_group_ranks(group))
+
+
+def _kimi_format_rank_errors(errors: list[tuple[int, str]], limit: int = 8) -> str:
+    shown = [f"rank {r}: {msg}" for r, msg in errors[:limit]]
+    suffix = f" ... (+{len(errors) - limit} more)" if len(errors) > limit else ""
+    return "; ".join(shown) + suffix
+
+
+def _kimi_group_check_error(
+    group: dist.ProcessGroup,
+    local_error: str | None,
+    *,
+    stage: str,
+    world_rank: int,
+    comm_device: torch.device | None = None,
+    flag_buf: torch.Tensor | None = None,
+) -> str | None:
+    """Two-stage collective error gate: 1-int32 all_reduce (using a pre-
+    allocated flag buffer when provided so OOM cannot break error propagation)
+    on the happy path; all_gather_object only when at least one rank failed."""
+    if flag_buf is not None:
+        flag = flag_buf
+        flag.fill_(1 if local_error is not None else 0)
+    else:
+        dev = comm_device if comm_device is not None else _kimi_comm_device_for_group(group)
+        flag = torch.tensor([1 if local_error is not None else 0], dtype=torch.int32, device=dev)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
+    if int(flag.item()) == 0:
+        return None
+    gsize = dist.get_world_size(group)
+    gathered: list[tuple[int, str | None] | None] = [None] * gsize
+    dist.all_gather_object(gathered, (world_rank, local_error), group=group)
+    failures = [(r, msg) for item in gathered if item is not None for r, msg in (item,) if msg is not None]
+    if not failures:
+        return f"{stage}: unknown peer failure"
+    return f"{stage} failed on {len(failures)}/{gsize} rank(s): {_kimi_format_rank_errors(failures)}"
+
+
+def _kimi_world_check_error_or_raise(
+    ctrl_group: dist.ProcessGroup,
+    local_error: str | None,
+    *,
+    stage: str,
+    world_rank: int,
+    flag_buf: torch.Tensor | None = None,
+) -> None:
+    summary = _kimi_group_check_error(
+        ctrl_group,
+        local_error,
+        stage=stage,
+        world_rank=world_rank,
+        comm_device=_kimi_comm_device_for_group(ctrl_group),
+        flag_buf=flag_buf,
+    )
+    if summary is not None:
+        raise RuntimeError(f"[kimi_fast_load] {summary}")
+
+
+def _kimi_ensure_gloo_subgroups_world(
+    needed_rank_tuples: list[tuple[int, ...]],
+    world_size: int,
+    world_rank: int,
+    ctrl_group: dist.ProcessGroup | None = None,
+) -> None:
+    """Collectively create and cache Gloo subgroups in identical deterministic
+    order across all WORLD ranks (deadlock-free & re-entrancy-safe).
+
+    Every rank (member and non-member alike) records completion in the WORLD-
+    lifecycle-scoped cache (members store ``pg``, non-members store
+    ``_KIMI_NON_MEMBER_SUBGROUP``). Before calling ``dist.new_group``, WORLD
+    reduces per-group cache hits with ``MIN`` so all ranks make the exact same
+    reuse-vs-create decision in identical global sorted order on every load.
+    """
+    _kimi_sync_gloo_cache_lifecycle(world_size, world_rank)
+    sorted_needed = sorted({tuple(int(r) for r in rt) for rt in needed_rank_tuples})
+    if not sorted_needed:
+        return
+
+    full_world = tuple(range(world_size))
+    world_gloo = _kimi_get_world_gloo_group()
+
+    local_hits = [1 if _kimi_cached_gloo_entry_valid(rt, world_rank) else 0 for rt in sorted_needed]
+    if world_size > 1 and dist.is_initialized():
+        cg = ctrl_group if ctrl_group is not None else _kimi_get_ctrl_group()
+        cdev = _kimi_comm_device_for_group(cg)
+        hit_t = torch.tensor(local_hits, dtype=torch.int32, device=cdev)
+        dist.all_reduce(hit_t, op=dist.ReduceOp.MIN, group=cg)
+        global_hits = [int(v) for v in hit_t.to("cpu").tolist()]
+    else:
+        global_hits = local_hits
+
+    for ranks_tuple, all_cached in zip(sorted_needed, global_hits, strict=True):
+        if all_cached:
+            continue
+        if ranks_tuple == full_world:
+            if world_gloo is not None:
+                _KIMI_GLOO_SUBGROUP_CACHE[ranks_tuple] = world_gloo
+            else:
+                pg = dist.new_group(backend="gloo")
+                _KIMI_GLOO_SUBGROUP_CACHE[ranks_tuple] = pg
+            continue
+        # dist.new_group is a WORLD-collective call in PyTorch c10d: all ranks participate
+        # in identical sorted order, and all ranks cache the outcome (including non-members).
+        pg = dist.new_group(ranks=list(ranks_tuple), backend="gloo")
+        if world_rank in ranks_tuple:
+            _KIMI_GLOO_SUBGROUP_CACHE[ranks_tuple] = pg
+        else:
+            _KIMI_GLOO_SUBGROUP_CACHE[ranks_tuple] = _KIMI_NON_MEMBER_SUBGROUP
+
+
+def _kimi_resolve_comm_group(
+    orig_group: dist.ProcessGroup,
+    backend_pref: str,
+    world_size: int,
+) -> dist.ProcessGroup:
+    """Resolve the active communication ProcessGroup for ``auto`` / ``hccl`` /
+    ``gloo``."""
+    orig_backend = str(dist.get_backend(orig_group)).lower()
+    if backend_pref == "auto":
+        return orig_group
+    if backend_pref == "hccl":
+        if orig_backend != "hccl":
+            raise RuntimeError(f"Requested backend='hccl', but mesh process group uses backend={orig_backend!r}")
+        return orig_group
+    if backend_pref == "gloo":
+        if orig_backend == "gloo":
+            return orig_group
+        _kimi_sync_gloo_cache_lifecycle(world_size, dist.get_rank() if dist.is_initialized() else 0)
+        ranks_tuple = _kimi_group_ranks_tuple(orig_group)
+        if ranks_tuple == tuple(range(world_size)):
+            world_gloo = _kimi_get_world_gloo_group()
+            if world_gloo is not None:
+                return world_gloo
+        pg = _KIMI_GLOO_SUBGROUP_CACHE.get(ranks_tuple)
+        if pg is None or pg is _KIMI_NON_MEMBER_SUBGROUP:
+            raise RuntimeError(f"Gloo subgroup for ranks {ranks_tuple[:8]} was not initialized in preflight")
+        if _kimi_group_ranks_tuple(pg) != ranks_tuple:
+            raise RuntimeError(
+                f"Gloo subgroup rank ordering mismatch: {_kimi_group_ranks_tuple(pg)[:8]} != {ranks_tuple[:8]}"
+            )
+        return pg
+    raise ValueError(f"Unsupported communication backend: {backend_pref!r}")
+
+
+@dataclass
+class _KimiEvictStats:
+    calls: int = 0
+    bytes_advised: int = 0
+    failures: int = 0
+    extra_scale_opens: int = 0
+    max_prefetch_bytes: int = 0
+
+    def merge(self, other: _KimiEvictStats) -> None:
+        self.calls += other.calls
+        self.bytes_advised += other.bytes_advised
+        self.failures += other.failures
+        self.extra_scale_opens += other.extra_scale_opens
+        if other.max_prefetch_bytes > self.max_prefetch_bytes:
+            self.max_prefetch_bytes = other.max_prefetch_bytes
+
+
+def _kimi_read_safetensors_header(path: Path) -> tuple[int, dict[str, Any]]:
+    import struct
+
+    with open(path, "rb") as fh:
+        prefix = fh.read(8)
+        if len(prefix) != 8:
+            raise ValueError(f"Truncated safetensors header length in {path}")
+        header_len = struct.unpack("<Q", prefix)[0]
+        raw_hdr = fh.read(header_len)
+        if len(raw_hdr) != header_len:
+            raise ValueError(f"Truncated safetensors header JSON in {path}")
+        header = json.loads(raw_hdr)
+    if not isinstance(header, dict):
+        raise ValueError(f"Invalid safetensors header object in {path}")
+    return 8 + header_len, header
+
+
+def _kimi_evict_file_ranges(
+    path: Path,
+    data_base: int,
+    ranges: list[tuple[int, int]],
+    stats: _KimiEvictStats | None = None,
+) -> None:
+    if not ranges or not hasattr(os, "posix_fadvise"):
+        return
+    ordered = sorted(ranges)
+    merged: list[tuple[int, int]] = []
+    for start, stop in ordered:
+        if stop <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], stop))
+        else:
+            merged.append((start, stop))
+    if not merged:
+        return
+    fd = None
+    page_size = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+    skip_subpage_micro = len(merged) > 64
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        for start, stop in merged:
+            length = stop - start
+            abs_start = data_base + start
+            if skip_subpage_micro and length < page_size:
+                aligned_start = ((abs_start + page_size - 1) // page_size) * page_size
+                aligned_stop = ((abs_start + length) // page_size) * page_size
+                if aligned_start >= aligned_stop:
+                    continue
+            if stats is not None:
+                stats.calls += 1
+            try:
+                os.posix_fadvise(fd, abs_start, length, os.POSIX_FADV_DONTNEED)
+                if stats is not None:
+                    stats.bytes_advised += length
+            except OSError:
+                if stats is not None:
+                    stats.failures += 1
+                break
+    except OSError:
+        if stats is not None:
+            stats.failures += 1
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+@dataclass(frozen=True)
+class _KimiExpertProjTask:
+    task_idx: int
+    key: str
+    shard: str
+    scale_shard: str | None
+    packed: bool
+    out_dim: int
+    width: int
+    dim1_splits: tuple[tuple[int, int], ...]
+    target_view: torch.Tensor
+
+
+@dataclass(frozen=True)
+class _KimiExpertSubTask:
+    task: _KimiExpertProjTask
+    out_start: int
+    out_len: int
+    is_last_for_task: bool
+
+
+@dataclass(frozen=True)
+class _KimiDenseTask:
+    task_idx: int
+    name: str
+    shard: str
+    global_shape: tuple[int, ...]
+    param_numel: int
+    row_elems: int
+    local: torch.Tensor
+    offsets: tuple[int, ...]
+    dim0_splits: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
+class _KimiDenseChunk:
+    task: _KimiDenseTask
+    elem_off: int
+    elem_len: int
+    is_last_for_task: bool
+    is_row_aligned: bool
+
+
+def _kimi_assign_dense_shard_owners(
+    shards_to_est_bytes: dict[str, int],
+    group_size: int,
+    local_world_size: int | None = None,
+) -> dict[str, int]:
+    """Deterministically spread dense shards across nodes and ranks with greedy
+    balance."""
+    if local_world_size is None:
+        local_world_size = _kimi_parse_local_world_size(group_size)
+    else:
+        if not isinstance(local_world_size, int) or isinstance(local_world_size, bool) or local_world_size <= 0:
+            raise ValueError(f"Invalid local_world_size={local_world_size!r}: must be a positive integer")
+    if group_size % local_world_size == 0:
+        num_nodes = group_size // local_world_size
+        lws = local_world_size
+    elif local_world_size > group_size and local_world_size % group_size == 0:
+        # Subgroup wholly contained within one physical node (e.g. HSDP intra-node FSDP group).
+        num_nodes = 1
+        lws = group_size
+    else:
+        raise ValueError(
+            f"Invalid local_world_size={local_world_size} for group_size={group_size}: must be evenly divisible"
+        )
+    node_bytes = [0] * num_nodes
+    node_used = [0] * num_nodes
+    owners: dict[str, int] = {}
+    for shard, est_bytes in sorted(shards_to_est_bytes.items(), key=lambda kv: (-kv[1], kv[0])):
+        node = min(range(num_nodes), key=lambda n: (node_bytes[n], node_used[n], n))
+        owners[shard] = node * lws + (node_used[node] % lws)
+        node_bytes[node] += est_bytes
+        node_used[node] += 1
+    return owners
+
+
+def _kimi_plan_expert_rounds(
+    owner_tasks_dt: list[list[_KimiExpertProjTask]],
+    efsdp_size: int,
+    elem_bytes: int,
+    requested_batch_projs: int,
+    max_comm_bytes: int,
+) -> tuple[list[list[list[_KimiExpertSubTask]]], int, bool]:
+    """Build deterministic EFSDP communication rounds strictly honoring
+    ``send_bytes[r] + recv_bytes[r] <= max_comm_bytes`` on every rank
+    (including sparse self-pad headroom).
+
+    Dynamically clamps ``batch_projs`` and falls back to ``out_dim`` sub-
+    slicing if even 1 whole projection exceeds budget.
+    """
+    pad_margin = 2 * elem_bytes
+    eff_limit = max_comm_bytes - pad_margin
+    if eff_limit < elem_bytes:
+        raise ValueError(
+            f"RELAX_KIMI_LOAD_MAX_COMM_MB budget ({max_comm_bytes} B) is too small for wire dtype ({elem_bytes} B)"
+        )
+
+    def _rounds_fit(rounds_candidate: list[list[list[_KimiExpertSubTask]]]) -> bool:
+        for rnd in rounds_candidate:
+            send_b = [sum(st.task.width * st.out_len * elem_bytes for st in rnd[src]) for src in range(efsdp_size)]
+            recv_b = [
+                sum(
+                    st.task.dim1_splits[dst][0] * st.out_len * elem_bytes
+                    for src in range(efsdp_size)
+                    for st in rnd[src]
+                )
+                for dst in range(efsdp_size)
+            ]
+            for r in range(efsdp_size):
+                if send_b[r] + recv_b[r] > eff_limit:
+                    return False
+        return True
+
+    max_len = max((len(lst) for lst in owner_tasks_dt), default=0)
+    if max_len == 0:
+        return [], requested_batch_projs, False
+
+    min_proj_bytes = min(
+        (t.width * t.out_dim * elem_bytes for lst in owner_tasks_dt for t in lst if t.width > 0 and t.out_dim > 0),
+        default=elem_bytes,
+    )
+    # Upper bound on whole-projection batch size before exact per-round verification.
+    b_hi = min(requested_batch_projs, max(1, eff_limit // max(1, min_proj_bytes)))
+    full_owner_subs: list[list[_KimiExpertSubTask]] = [
+        [_KimiExpertSubTask(task=t, out_start=0, out_len=t.out_dim, is_last_for_task=True) for t in owner_tasks_dt[r]]
+        for r in range(efsdp_size)
+    ]
+
+    for cand_b in range(b_hi, 0, -1):
+        num_rounds = (max_len + cand_b - 1) // cand_b
+        rounds_cand = [
+            [full_owner_subs[r][i * cand_b : (i + 1) * cand_b] for r in range(efsdp_size)] for i in range(num_rounds)
+        ]
+        if _rounds_fit(rounds_cand):
+            return rounds_cand, cand_b, False
+
+    # Even batch_projs=1 exceeds max_comm_bytes: sub-slice oversized projections along out_dim.
+    max_width = max((t.width for lst in owner_tasks_dt for t in lst), default=1)
+    max_dim1_sum = max(
+        (
+            sum(max((t.dim1_splits[r][0] for t in owner_tasks_dt[src]), default=0) for src in range(efsdp_size))
+            for r in range(efsdp_size)
+        ),
+        default=1,
+    )
+    max_out_per_round = eff_limit // max(1, (max_width + max_dim1_sum) * elem_bytes)
+    if max_out_per_round < 1:
+        raise ValueError(
+            f"RELAX_KIMI_LOAD_MAX_COMM_MB budget ({max_comm_bytes} B) cannot accommodate even a 1-column "
+            f"expert slice (max_width={max_width}, max_dim1_sum={max_dim1_sum}, elem_bytes={elem_bytes})"
+        )
+
+    sliced_owner_subs: list[list[_KimiExpertSubTask]] = []
+    for r in range(efsdp_size):
+        subs_r: list[_KimiExpertSubTask] = []
+        for t in owner_tasks_dt[r]:
+            for o0 in range(0, t.out_dim, max_out_per_round):
+                olen = min(max_out_per_round, t.out_dim - o0)
+                subs_r.append(
+                    _KimiExpertSubTask(
+                        task=t,
+                        out_start=o0,
+                        out_len=olen,
+                        is_last_for_task=(o0 + olen >= t.out_dim),
+                    )
+                )
+        sliced_owner_subs.append(subs_r)
+
+    num_sliced_rounds = max((len(lst) for lst in sliced_owner_subs), default=0)
+    rounds_sliced = [[sliced_owner_subs[r][i : i + 1] for r in range(efsdp_size)] for i in range(num_sliced_rounds)]
+    if not _rounds_fit(rounds_sliced):
+        raise ValueError(f"Expert sub-sliced rounds still exceed RELAX_KIMI_LOAD_MAX_COMM_MB ({max_comm_bytes} B)")
+    return rounds_sliced, 1, True
+
+
+def _kimi_plan_dense_waves(
+    owner_tasks_dt: list[list[_KimiDenseTask]],
+    fsdp_size: int,
+    elem_bytes: int,
+    dense_wave_bytes: int,
+    max_comm_bytes: int,
+) -> list[list[list[_KimiDenseChunk]]]:
+    """Build deterministic Dense AlltoAllV waves enforcing BOTH per-rank send
+    cap (``dense_wave_bytes``) AND joint per-rank ``send_bytes[r] +
+    recv_bytes[r] <= max_comm_bytes`` across all owners simultaneously.
+
+    Automatically falls back to flat element sub-chunking when an ultra-wide
+    single row exceeds budget.
+    """
+    pad_margin = 2 * elem_bytes
+    eff_total_limit = max_comm_bytes - pad_margin
+    # Reserve 1-element self-loop headroom inside the independent per-rank send cap too.
+    eff_send_limit = min(dense_wave_bytes - elem_bytes, eff_total_limit)
+    if eff_total_limit < elem_bytes or eff_send_limit < elem_bytes:
+        raise ValueError(
+            f"Dense comm budget too small: dense_wave_bytes={dense_wave_bytes}, "
+            f"max_comm_bytes={max_comm_bytes}, elem_bytes={elem_bytes}"
+        )
+
+    # Cache local element counts per unique (dim0_splits, row_elems) shape for fast vectorized planning.
+    local_numels_cache: dict[tuple[tuple[tuple[int, int], ...], int], torch.Tensor] = {}
+
+    def _get_local_numels(t: _KimiDenseTask) -> torch.Tensor:
+        ckey = (t.dim0_splits, t.row_elems)
+        vec = local_numels_cache.get(ckey)
+        if vec is None:
+            vec = torch.tensor([sz * t.row_elems for sz, _ in t.dim0_splits], dtype=torch.int64)
+            local_numels_cache[ckey] = vec
+        return vec
+
+    # Step 1: Split each owner's tasks into budget-compliant chunks while preserving shard order.
+    owner_queues: list[list[tuple[_KimiDenseChunk, int, torch.Tensor, int]]] = [[] for _ in range(fsdp_size)]
+    for r in range(fsdp_size):
+        for t in owner_tasks_dt[r]:
+            local_numels = _get_local_numels(t)
+            max_local_elems = int(local_numels.max().item()) if fsdp_size > 0 else 0
+            if max_local_elems == 0:
+                continue
+            active_ranks = int((local_numels > 0).sum().item())
+            total_bytes = t.param_numel * elem_bytes
+            max_dst_bytes = max_local_elems * elem_bytes
+
+            if total_bytes <= eff_send_limit and total_bytes + max_dst_bytes <= eff_total_limit:
+                sub_ranges = [(0, max_local_elems)]
+            else:
+                # Choose element window per rank so single chunk satisfies both send and send+recv limits.
+                max_elems_by_send = eff_send_limit // max(1, active_ranks * elem_bytes)
+                max_elems_by_total = eff_total_limit // max(1, (active_ranks + 1) * elem_bytes)
+                raw_elem_len = min(max_elems_by_send, max_elems_by_total)
+                if raw_elem_len < 1:
+                    raise ValueError(
+                        f"Dense comm budget too small to split {t.name} ({t.global_shape}, "
+                        f"active_ranks={active_ranks}, eff_send_limit={eff_send_limit}, "
+                        f"eff_total_limit={eff_total_limit})"
+                    )
+                if raw_elem_len >= t.row_elems:
+                    elem_len = (raw_elem_len // t.row_elems) * t.row_elems
+                else:
+                    # Ultra-wide single row exceeds budget: slice flat element ranges within each local shard.
+                    elem_len = raw_elem_len
+                sub_ranges = [(off, elem_len) for off in range(0, max_local_elems, elem_len)]
+
+            for idx_sub, (elem_off, elem_len) in enumerate(sub_ranges):
+                recv_elems_vec = torch.clamp(local_numels - elem_off, min=0, max=elem_len)
+                recv_bytes_vec = recv_elems_vec * elem_bytes
+                send_bytes = int(recv_bytes_vec.sum().item())
+                max_recv_b = int(recv_bytes_vec.max().item())
+                if send_bytes == 0:
+                    continue
+                is_row_aligned = (elem_off % t.row_elems == 0) and (
+                    (elem_len % t.row_elems == 0)
+                    or all((int(v) == 0 or int(v) % t.row_elems == 0) for v in recv_elems_vec.tolist())
+                )
+                ch = _KimiDenseChunk(
+                    task=t,
+                    elem_off=elem_off,
+                    elem_len=elem_len,
+                    is_last_for_task=(idx_sub == len(sub_ranges) - 1),
+                    is_row_aligned=is_row_aligned,
+                )
+                owner_queues[r].append((ch, send_bytes, recv_bytes_vec, max_recv_b))
+
+    # Step 2: Joint send + recv wave packing across all active owners.
+    active_owners = [r for r in range(fsdp_size) if owner_queues[r]]
+    q_pos = {r: 0 for r in active_owners}
+    waves: list[list[list[_KimiDenseChunk]]] = []
+
+    while active_owners:
+        wave_send = torch.zeros(fsdp_size, dtype=torch.int64)
+        wave_recv = torch.zeros(fsdp_size, dtype=torch.int64)
+        wave_total = torch.zeros(fsdp_size, dtype=torch.int64)
+        cur_max_total = 0
+        wave_chunks: list[list[_KimiDenseChunk]] = [[] for _ in range(fsdp_size)]
+
+        made_progress = True
+        while made_progress:
+            made_progress = False
+            for r in active_owners:
+                pos = q_pos[r]
+                q = owner_queues[r]
+                if pos >= len(q):
+                    continue
+                ch, ch_send_b, ch_recv_vec, ch_max_recv_b = q[pos]
+                new_send_r = int(wave_send[r].item()) + ch_send_b
+                if new_send_r > eff_send_limit:
+                    continue
+                new_total_r = int(wave_total[r].item()) + ch_send_b + int(ch_recv_vec[r].item())
+                if new_total_r > eff_total_limit:
+                    continue
+                # Fast-path upper bound before scanning all dst ranks.
+                if cur_max_total + ch_max_recv_b > eff_total_limit:
+                    cand_total = wave_total + ch_recv_vec
+                    cand_total[r] += ch_send_b
+                    cand_max = int(cand_total.max().item())
+                    if cand_max > eff_total_limit:
+                        continue
+                    wave_total = cand_total
+                    cur_max_total = cand_max
+                else:
+                    wave_total += ch_recv_vec
+                    wave_total[r] += ch_send_b
+                    cur_max_total = max(cur_max_total + ch_max_recv_b, new_total_r)
+                wave_send[r] = new_send_r
+                wave_recv += ch_recv_vec
+                wave_chunks[r].append(ch)
+                q_pos[r] = pos + 1
+                made_progress = True
+
+        if not any(wave_chunks):
+            raise ValueError(
+                f"Dense wave planner stalled: single chunk exceeds eff_total_limit={eff_total_limit} "
+                f"or eff_send_limit={eff_send_limit}"
+            )
+        waves.append(wave_chunks)
+        active_owners = [r for r in active_owners if q_pos[r] < len(owner_queues[r])]
+
+    return waves
+
+
 @torch.no_grad()
-def load_kimi_k31_weights_sharded(model: torch.nn.Module, checkpoint: str) -> None:
+def _kimi_read_expert_shard_full(
+    root: Path,
+    shard: str,
+    tasks: list[_KimiExpertProjTask],
+    header_info: tuple[int, dict[str, Any]],
+    extra_headers: dict[str, tuple[int, dict[str, Any]]],
+    drop_cache: bool,
+) -> tuple[dict[int, torch.Tensor], _KimiEvictStats]:
+    """Open one expert shard once, read all assigned projections in disk offset
+    order, copy into owned contiguous [in, out] buffers, release all mmap refs.
+
+    & close safe_open handles, and THEN evict only actually read byte ranges
+    (including cross-file MXFP4 scale shards).
+    """
+    from collections import defaultdict
+
+    from safetensors import safe_open
+
+    data_base, hdr = header_info
+    ordered = sorted(
+        tasks,
+        key=lambda t: hdr[t.key + "_packed" if t.packed else t.key]["data_offsets"][0],
+    )
+    out: dict[int, torch.Tensor] = {}
+    ranges: list[tuple[int, int]] = []
+    extra_scale_ranges: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    extra_scale_bases: dict[str, int] = {}
+    stats = _KimiEvictStats()
+    shard_path = root / shard
+
+    with ExitStack() as extra_stack:
+        extra_scale_files: dict[str, Any] = {}
+        with safe_open(shard_path, framework="pt", device="cpu") as sf:
+            for t in ordered:
+                if not t.packed:
+                    off0, off1 = hdr[t.key]["data_offsets"]
+                    ranges.append((off0, off1))
+                    w = sf.get_tensor(t.key)
+                    if tuple(w.shape) != (t.out_dim, t.width):
+                        raise ValueError(
+                            f"Invalid expert shape for {t.key}: expected {(t.out_dim, t.width)}, got {tuple(w.shape)}"
+                        )
+                    # Always clone into an owned heap tensor so mmap pages are faulted & detached before eviction.
+                    out[t.task_idx] = w.T.clone(memory_format=torch.contiguous_format)
+                    del w
+                else:
+                    pkey = t.key + "_packed"
+                    skey = t.key + "_scale"
+                    off0, off1 = hdr[pkey]["data_offsets"]
+                    ranges.append((off0, off1))
+                    packed = sf.get_tensor(pkey)
+                    if t.scale_shard == shard:
+                        so0, so1 = hdr[skey]["data_offsets"]
+                        ranges.append((so0, so1))
+                        scales = sf.get_tensor(skey)
+                    else:
+                        assert t.scale_shard is not None
+                        if t.scale_shard not in extra_scale_files:
+                            extra_scale_files[t.scale_shard] = extra_stack.enter_context(
+                                safe_open(root / t.scale_shard, framework="pt", device="cpu")
+                            )
+                            stats.extra_scale_opens += 1
+                        s_base, s_hdr = extra_headers.get(t.scale_shard) or _kimi_read_safetensors_header(
+                            root / t.scale_shard
+                        )
+                        extra_scale_bases[t.scale_shard] = s_base
+                        so0, so1 = s_hdr[skey]["data_offsets"]
+                        extra_scale_ranges[t.scale_shard].append((so0, so1))
+                        scales = extra_scale_files[t.scale_shard].get_tensor(skey)
+                    if (
+                        t.width % 32
+                        or tuple(packed.shape) != (t.out_dim, t.width // 2)
+                        or tuple(scales.shape) != (t.out_dim, t.width // 32)
+                    ):
+                        raise ValueError(
+                            f"Invalid MXFP4 expert shape for {t.key}: expected decoded shape {(t.out_dim, t.width)}"
+                        )
+                    decoded = _unpack_kimi_mxfp4(packed, scales)
+                    del packed, scales
+                    out[t.task_idx] = decoded.T.clone(memory_format=torch.contiguous_format)
+                    del decoded
+    # All mmap handles (primary + extra scale files) are closed and all mmap tensor refs are released.
+    if drop_cache:
+        _kimi_evict_file_ranges(shard_path, data_base, ranges, stats=stats)
+        for s_shard, s_ranges in extra_scale_ranges.items():
+            _kimi_evict_file_ranges(root / s_shard, extra_scale_bases[s_shard], s_ranges, stats=stats)
+    return out, stats
+
+
+@torch.no_grad()
+def _kimi_read_expert_shard_local_only(
+    root: Path,
+    shard: str,
+    tasks: list[_KimiExpertProjTask],
+    drop_cache: bool,
+) -> tuple[int, _KimiEvictStats]:
+    """Single-rank (efsdp==1) or legacy-expert-fallback sequential shard reader
+    writing directly into local targets.
+
+    Explicitly releases every ``get_slice`` handle before exiting and only
+    advises eviction for the exact byte sub-ranges read (never unread sibling
+    columns).
+    """
+    from collections import defaultdict
+
+    from safetensors import safe_open
+
+    shard_path = root / shard
+    data_base, hdr = _kimi_read_safetensors_header(shard_path)
+    ordered = sorted(
+        tasks,
+        key=lambda t: hdr[t.key + "_packed" if t.packed else t.key]["data_offsets"][0],
+    )
+    ranges: list[tuple[int, int]] = []
+    extra_scale_ranges: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    extra_scale_bases: dict[str, int] = {}
+    extra_scale_hdrs: dict[str, tuple[int, dict[str, Any]]] = {}
+    stats = _KimiEvictStats()
+    with ExitStack() as extra_stack:
+        extra_scale_files: dict[str, Any] = {}
+        with safe_open(shard_path, framework="pt", device="cpu") as sf:
+            for t in ordered:
+                size_me, start = t.dim1_splits[0]
+                if size_me <= 0:
+                    continue
+                stop = start + size_me
+                if not t.packed:
+                    tinfo = hdr[t.key]
+                    off0, off1 = tinfo["data_offsets"]
+                    eb = _KIMI_ST_DTYPE_MAP[tinfo["dtype"]].itemsize
+                    src = sf.get_slice(t.key)
+                    try:
+                        if tuple(src.get_shape()) != (t.out_dim, t.width):
+                            raise ValueError(f"Invalid expert shape for {t.key}: expected {(t.out_dim, t.width)}")
+                        weight = src[:, start:stop]
+                    finally:
+                        del src
+                    if start == 0 and stop == t.width:
+                        ranges.append((off0, off1))
+                    else:
+                        row_stride_b = t.width * eb
+                        col_start_b = start * eb
+                        col_stop_b = stop * eb
+                        for r in range(t.out_dim):
+                            base_r = off0 + r * row_stride_b
+                            ranges.append((base_r + col_start_b, base_r + col_stop_b))
+                else:
+                    pkey = t.key + "_packed"
+                    skey = t.key + "_scale"
+                    off0, off1 = hdr[pkey]["data_offsets"]
+                    data = sf.get_slice(pkey)
+                    scales = None
+                    try:
+                        if t.scale_shard == shard:
+                            so0, so1 = hdr[skey]["data_offsets"]
+                            scales = sf.get_slice(skey)
+                            target_scale_ranges = ranges
+                        else:
+                            if t.scale_shard is None:
+                                raise ValueError(f"Missing scale shard for packed expert {t.key}")
+                            if t.scale_shard not in extra_scale_files:
+                                extra_scale_files[t.scale_shard] = extra_stack.enter_context(
+                                    safe_open(root / t.scale_shard, framework="pt", device="cpu")
+                                )
+                                extra_scale_hdrs[t.scale_shard] = _kimi_read_safetensors_header(root / t.scale_shard)
+                                stats.extra_scale_opens += 1
+                            s_base, s_hdr = extra_scale_hdrs[t.scale_shard]
+                            extra_scale_bases[t.scale_shard] = s_base
+                            so0, so1 = s_hdr[skey]["data_offsets"]
+                            scales = extra_scale_files[t.scale_shard].get_slice(skey)
+                            target_scale_ranges = extra_scale_ranges[t.scale_shard]
+                        if (
+                            t.width % 32
+                            or tuple(data.get_shape()) != (t.out_dim, t.width // 2)
+                            or tuple(scales.get_shape()) != (t.out_dim, t.width // 32)
+                        ):
+                            raise ValueError(
+                                f"Invalid MXFP4 expert shape for {t.key}: expected decoded shape {(t.out_dim, t.width)}"
+                            )
+                        first, end = start // 32, (stop + 31) // 32
+                        decoded = _unpack_kimi_mxfp4(data[:, first * 16 : end * 16], scales[:, first:end])
+                    finally:
+                        del data
+                        if scales is not None:
+                            del scales
+                    weight = decoded[:, start - first * 32 : stop - first * 32]
+                    del decoded
+                    if first == 0 and end * 32 >= t.width:
+                        ranges.append((off0, off1))
+                        target_scale_ranges.append((so0, so1))
+                    else:
+                        p_stride = t.width // 2
+                        s_stride = t.width // 32
+                        for r in range(t.out_dim):
+                            p_base = off0 + r * p_stride
+                            ranges.append((p_base + first * 16, p_base + end * 16))
+                            s_base_r = so0 + r * s_stride
+                            target_scale_ranges.append((s_base_r + first, s_base_r + end))
+                t.target_view.copy_(weight.T)
+                del weight
+    if drop_cache:
+        _kimi_evict_file_ranges(shard_path, data_base, ranges, stats=stats)
+        for s_shard, s_ranges in extra_scale_ranges.items():
+            _kimi_evict_file_ranges(root / s_shard, extra_scale_bases[s_shard], s_ranges, stats=stats)
+    return 1 + stats.extra_scale_opens, stats
+
+
+@torch.no_grad()
+def _kimi_read_dense_shard_full(
+    root: Path,
+    shard: str,
+    tasks: list[_KimiDenseTask],
+    header_info: tuple[int, dict[str, Any]],
+    drop_cache: bool,
+) -> tuple[dict[int, torch.Tensor], _KimiEvictStats]:
+    """Open one dense shard once, read assigned tensors sequentially into owned
+    heap buffers detached from mmap, validate A_log/shape, release all mmap
+    refs and close safe_open, and THEN evict read byte ranges."""
+    from safetensors import safe_open
+
+    data_base, hdr = header_info
+    ordered = sorted(tasks, key=lambda t: hdr[t.name]["data_offsets"][0])
+    out: dict[int, torch.Tensor] = {}
+    ranges: list[tuple[int, int]] = []
+    stats = _KimiEvictStats()
+    shard_path = root / shard
+    with safe_open(shard_path, framework="pt", device="cpu") as sf:
+        for t in ordered:
+            off0, off1 = hdr[t.name]["data_offsets"]
+            ranges.append((off0, off1))
+            tensor = sf.get_tensor(t.name)
+            shape = list(tensor.shape)
+            if t.name.endswith(".A_log") and shape == [128] and t.global_shape == (96,):
+                if torch.count_nonzero(tensor[96:]):
+                    raise ValueError(f"Nonzero KDA padding in {t.name}")
+                owned = tensor[:96].clone(memory_format=torch.contiguous_format)
+            elif tuple(shape) != t.global_shape:
+                raise ValueError(f"Invalid shape for {t.name}: {shape}, expected {t.global_shape}")
+            else:
+                # Clone to materialize pages inside the reader thread and fully detach from mmap before DONTNEED.
+                owned = tensor.clone(memory_format=torch.contiguous_format)
+            del tensor
+            out[t.task_idx] = owned
+    # safe_open is closed and zero mmap references remain alive.
+    if drop_cache:
+        _kimi_evict_file_ranges(shard_path, data_base, ranges, stats=stats)
+    return out, stats
+
+
+def _kimi_load_experts_fast(
+    root: Path,
+    index: dict[str, str],
+    expert_groups: list[tuple[dist.ProcessGroup | None, int, int, list[_KimiExpertProjTask]]],
+    *,
+    num_workers: int,
+    batch_projs: int,
+    max_comm_bytes: int,
+    drop_cache: bool,
+    world_rank: int,
+    world_size: int,
+    expert_backend: str,
+    prefetch_bytes: int = 512 * 1024 * 1024,
+    resolved_groups: dict[int, tuple[dist.ProcessGroup, torch.device, torch.Tensor]] | None = None,
+) -> tuple[int, list[torch.device], _KimiEvictStats, str | None]:
+    """Load routed expert projections with EFSDP cross-rank shard
+    deduplication, bounded send+recv all_to_all_single, byte-bounded host
+    prefetch window, and pre-allocated EFSDP failure gates (before header
+    reduce, prefetch init, every round collective, and post-loop
+    writeback/drain).
+
+    Never inserts a WORLD barrier between Expert rounds (different EFSDP groups
+    legitimately have different round counts, e.g. 62 vs 63). Returns any
+    group-level error so the caller can perform a unified WORLD rollup before
+    entering the Dense stage.
+    """
+    from collections import defaultdict, deque
+    from concurrent.futures import ThreadPoolExecutor
+
+    used_comm_devices: list[torch.device] = []
+    total_opens = 0
+    evict_stats = _KimiEvictStats()
+    stage_error: str | None = None
+    all_expert_shards = sorted({s for k, s in index.items() if ".experts." in k})
+    shard_to_idx = {s: i for i, s in enumerate(all_expert_shards)}
+
+    for grp_idx, (orig_efsdp_group, efsdp_size, efsdp_rank, tasks) in enumerate(expert_groups):
+        if not tasks:
+            continue
+        if orig_efsdp_group is None or efsdp_size <= 1:
+            try:
+                by_shard: dict[str, list[_KimiExpertProjTask]] = defaultdict(list)
+                for t in tasks:
+                    by_shard[t.shard].append(t)
+                if num_workers <= 1 or len(by_shard) <= 1:
+                    for shard, stasks in by_shard.items():
+                        opens, st = _kimi_read_expert_shard_local_only(root, shard, stasks, drop_cache)
+                        total_opens += opens
+                        evict_stats.merge(st)
+                else:
+                    with ThreadPoolExecutor(max_workers=min(num_workers, len(by_shard))) as pool:
+                        futs = [
+                            pool.submit(_kimi_read_expert_shard_local_only, root, shard, stasks, drop_cache)
+                            for shard, stasks in by_shard.items()
+                        ]
+                        for fut in futs:
+                            opens, st = fut.result()
+                            total_opens += opens
+                            evict_stats.merge(st)
+            except Exception as exc:
+                stage_error = stage_error or f"expert_local: {type(exc).__name__}: {exc}"
+            continue
+
+        if resolved_groups is not None and grp_idx in resolved_groups:
+            efsdp_group, comm_device, efsdp_flag_buf = resolved_groups[grp_idx]
+        else:
+            efsdp_group = _kimi_resolve_comm_group(orig_efsdp_group, expert_backend, world_size)
+            comm_device = _kimi_comm_device_for_group(efsdp_group)
+            efsdp_flag_buf = torch.zeros(1, dtype=torch.int32, device=comm_device)
+        used_comm_devices.append(comm_device)
+
+        # Deterministic shard-level owner assignment: each expert shard is opened by at most 1 EFSDP rank.
+        owner_by_shard: dict[int, dict[str, list[_KimiExpertProjTask]]] = {
+            r: defaultdict(list) for r in range(efsdp_size)
+        }
+        for t in tasks:
+            owner_ef = shard_to_idx[t.shard] % efsdp_size
+            owner_by_shard[owner_ef][t.shard].append(t)
+
+        owner_tasks_all: list[list[_KimiExpertProjTask]] = []
+        for r in range(efsdp_size):
+            flat: list[_KimiExpertProjTask] = []
+            for sname in sorted(owner_by_shard[r]):
+                flat.extend(owner_by_shard[r][sname])
+            owner_tasks_all.append(flat)
+
+        # Phase 1: 1-shot header inspection ONLY on owned shards + pre-allocated gate BEFORE meta all_reduce.
+        my_shards = sorted(owner_by_shard[efsdp_rank])
+        my_headers: dict[str, tuple[int, dict[str, Any]]] = {}
+        extra_headers: dict[str, tuple[int, dict[str, Any]]] = {}
+        local_error: str | None = None
+        meta_dev: torch.Tensor | None = None
+
+        def _load_hdr(sname: str) -> tuple[str, tuple[int, dict[str, Any]]]:
+            return sname, _kimi_read_safetensors_header(root / sname)
+
+        try:
+            meta_cpu = torch.zeros(len(tasks), dtype=torch.int32)
+            if num_workers <= 1 or len(my_shards) <= 1:
+                for sname in my_shards:
+                    my_headers[sname] = _kimi_read_safetensors_header(root / sname)
+            else:
+                with ThreadPoolExecutor(max_workers=min(num_workers, len(my_shards))) as pool:
+                    for sname, hinfo in pool.map(_load_hdr, my_shards):
+                        my_headers[sname] = hinfo
+
+            for t in owner_tasks_all[efsdp_rank]:
+                _, hdr = my_headers[t.shard]
+                if not t.packed:
+                    info = hdr.get(t.key)
+                    if info is None:
+                        raise ValueError(f"Missing expert tensor {t.key} in {t.shard}")
+                    if tuple(info["shape"]) != (t.out_dim, t.width):
+                        raise ValueError(f"Invalid expert shape for {t.key}: expected {(t.out_dim, t.width)}")
+                    dt = _KIMI_ST_DTYPE_MAP[info["dtype"]]
+                    meta_cpu[t.task_idx] = _KIMI_DTYPE_TO_CODE[dt]
+                else:
+                    pkey, skey = t.key + "_packed", t.key + "_scale"
+                    pinfo = hdr.get(pkey)
+                    if t.scale_shard == t.shard:
+                        sinfo = hdr.get(skey)
+                    else:
+                        if t.scale_shard is None:
+                            raise ValueError(f"Missing scale shard for packed expert {t.key}")
+                        if t.scale_shard not in extra_headers:
+                            extra_headers[t.scale_shard] = _kimi_read_safetensors_header(root / t.scale_shard)
+                        sinfo = extra_headers[t.scale_shard][1].get(skey)
+                    if (
+                        pinfo is None
+                        or sinfo is None
+                        or t.width % 32
+                        or tuple(pinfo["shape"]) != (t.out_dim, t.width // 2)
+                        or tuple(sinfo["shape"]) != (t.out_dim, t.width // 32)
+                    ):
+                        raise ValueError(
+                            f"Invalid MXFP4 expert shape for {t.key}: expected decoded shape {(t.out_dim, t.width)}"
+                        )
+                    meta_cpu[t.task_idx] = _KIMI_DTYPE_TO_CODE[torch.bfloat16]
+            meta_dev = meta_cpu.to(comm_device) if comm_device.type != "cpu" else meta_cpu
+        except Exception as exc:
+            local_error = f"{type(exc).__name__}: {exc}"
+            meta_dev = None
+
+        hdr_summary = _kimi_group_check_error(
+            efsdp_group,
+            local_error,
+            stage="expert_header",
+            world_rank=world_rank,
+            comm_device=comm_device,
+            flag_buf=efsdp_flag_buf,
+        )
+        if hdr_summary is not None:
+            del meta_dev
+            stage_error = stage_error or hdr_summary
+            continue
+
+        assert meta_dev is not None
+        dist.all_reduce(meta_dev, op=dist.ReduceOp.MAX, group=efsdp_group)
+        meta_synced: torch.Tensor | None = None
+        meta_d2h_err: str | None = None
+        try:
+            meta_synced = meta_dev.to("cpu") if comm_device.type != "cpu" else meta_dev
+        except Exception as exc:
+            meta_d2h_err = f"expert_meta_d2h: {type(exc).__name__}: {exc}"
+        finally:
+            del meta_dev
+
+        meta_d2h_summary = _kimi_group_check_error(
+            efsdp_group,
+            meta_d2h_err,
+            stage="expert_meta_d2h",
+            world_rank=world_rank,
+            comm_device=comm_device,
+            flag_buf=efsdp_flag_buf,
+        )
+        if meta_d2h_summary is not None:
+            stage_error = stage_error or meta_d2h_summary
+            continue
+        assert meta_synced is not None
+
+        # Phase 2: Per-dtype bounded communication rounds with per-round + post-writeback EFSDP gates.
+        dtype_codes = sorted({int(meta_synced[t.task_idx].item()) for t in tasks})
+        group_aborted = False
+        for code in dtype_codes:
+            if group_aborted:
+                break
+            wire_dtype = _KIMI_CODE_TO_DTYPE[code]
+            owner_tasks_dt: list[list[_KimiExpertProjTask]] = [
+                [t for t in owner_tasks_all[r] if int(meta_synced[t.task_idx].item()) == code]
+                for r in range(efsdp_size)
+            ]
+
+            plan_err: str | None = None
+            rounds: list[list[list[_KimiExpertSubTask]]] = []
+            try:
+                rounds, _, _ = _kimi_plan_expert_rounds(
+                    owner_tasks_dt,
+                    efsdp_size=efsdp_size,
+                    elem_bytes=wire_dtype.itemsize,
+                    requested_batch_projs=batch_projs,
+                    max_comm_bytes=max_comm_bytes,
+                )
+            except Exception as exc:
+                plan_err = f"expert_plan: {type(exc).__name__}: {exc}"
+
+            plan_summary = _kimi_group_check_error(
+                efsdp_group,
+                plan_err,
+                stage="expert_plan",
+                world_rank=world_rank,
+                comm_device=comm_device,
+                flag_buf=efsdp_flag_buf,
+            )
+            if plan_summary is not None:
+                stage_error = stage_error or plan_summary
+                group_aborted = True
+                break
+
+            if not rounds:
+                continue
+
+            my_shard_order: list[str] = []
+            my_shard_tasks_dt: dict[str, list[_KimiExpertProjTask]] = defaultdict(list)
+            for t in owner_tasks_dt[efsdp_rank]:
+                if t.shard not in my_shard_tasks_dt:
+                    my_shard_order.append(t.shard)
+                my_shard_tasks_dt[t.shard].append(t)
+
+            shard_est_bytes = {
+                sname: sum(t.width * t.out_dim * wire_dtype.itemsize for t in stasks)
+                for sname, stasks in my_shard_tasks_dt.items()
+            }
+            ready_tensors: dict[int, torch.Tensor] = {}
+            ready_bytes = 0
+            in_flight_bytes = 0
+            shard_cursor = 0
+            in_flight: deque[tuple[str, int, Any]] = deque()
+            max_in_flight = max(1, min(num_workers, len(my_shard_order))) if my_shard_order else 0
+
+            pool: ThreadPoolExecutor | None = None
+            prefetch_init_err: str | None = None
+
+            def _fill_prefetch(force_one: bool = False) -> None:
+                nonlocal shard_cursor, in_flight_bytes
+                assert pool is not None
+                while len(in_flight) < max_in_flight and shard_cursor < len(my_shard_order):
+                    sname = my_shard_order[shard_cursor]
+                    next_b = shard_est_bytes.get(sname, 0)
+                    if not force_one and (in_flight or ready_bytes > 0):
+                        if ready_bytes + in_flight_bytes + next_b > prefetch_bytes:
+                            break
+                    shard_cursor += 1
+                    fut = pool.submit(
+                        _kimi_read_expert_shard_full,
+                        root,
+                        sname,
+                        my_shard_tasks_dt[sname],
+                        my_headers[sname],
+                        extra_headers,
+                        drop_cache,
+                    )
+                    in_flight.append((sname, next_b, fut))
+                    in_flight_bytes += next_b
+                    if ready_bytes + in_flight_bytes > evict_stats.max_prefetch_bytes:
+                        evict_stats.max_prefetch_bytes = ready_bytes + in_flight_bytes
+                    if force_one:
+                        break
+
+            try:
+                if max_in_flight > 0:
+                    pool = ThreadPoolExecutor(max_workers=max_in_flight)
+                    _fill_prefetch()
+            except Exception as exc:
+                prefetch_init_err = f"expert_prefetch_init: {type(exc).__name__}: {exc}"
+
+            try:
+                init_summary = _kimi_group_check_error(
+                    efsdp_group,
+                    prefetch_init_err,
+                    stage="expert_prefetch_init",
+                    world_rank=world_rank,
+                    comm_device=comm_device,
+                    flag_buf=efsdp_flag_buf,
+                )
+                if init_summary is not None:
+                    stage_error = stage_error or init_summary
+                    group_aborted = True
+                    break
+
+                pending_wb_err: str | None = None
+                for round_idx, round_subs in enumerate(rounds):
+                    my_round = round_subs[efsdp_rank]
+
+                    all_splits = [
+                        [
+                            sum(st.task.dim1_splits[dst][0] * st.out_len for st in round_subs[src])
+                            for dst in range(efsdp_size)
+                        ]
+                        for src in range(efsdp_size)
+                    ]
+                    send_splits = list(all_splits[efsdp_rank])
+                    recv_splits = [all_splits[src][efsdp_rank] for src in range(efsdp_size)]
+
+                    first_split = all_splits[0][0]
+                    uniform_all_ranks = first_split > 0 and all(
+                        val == first_split for row in all_splits for val in row
+                    )
+                    if not uniform_all_ranks:
+                        pad_self = (sum(send_splits) == 0) or (sum(recv_splits) == 0)
+                        if pad_self:
+                            send_splits[efsdp_rank] += 1
+                            recv_splits[efsdp_rank] += 1
+
+                    round_err: str | None = pending_wb_err
+                    send_cpu: torch.Tensor | None = None
+                    send_dev: torch.Tensor | None = None
+                    recv_dev: torch.Tensor | None = None
+                    if round_err is None:
+                        try:
+                            for st in my_round:
+                                while st.task.task_idx not in ready_tensors:
+                                    if not in_flight:
+                                        _fill_prefetch(force_one=True)
+                                    _, est_b, fut = in_flight.popleft()
+                                    in_flight_bytes = max(0, in_flight_bytes - est_b)
+                                    loaded_dict, st_evict = fut.result()
+                                    for tid, ten in loaded_dict.items():
+                                        ready_tensors[tid] = ten
+                                        ready_bytes += ten.numel() * ten.element_size()
+                                    if ready_bytes + in_flight_bytes > evict_stats.max_prefetch_bytes:
+                                        evict_stats.max_prefetch_bytes = ready_bytes + in_flight_bytes
+                                    evict_stats.merge(st_evict)
+                                    total_opens += 1 + st_evict.extra_scale_opens
+                                    _fill_prefetch()
+
+                            send_cpu = torch.zeros(sum(send_splits), dtype=wire_dtype)
+                            send_cursors = [0] * efsdp_size
+                            acc = 0
+                            for dst in range(efsdp_size):
+                                send_cursors[dst] = acc
+                                acc += send_splits[dst]
+
+                            for st in my_round:
+                                t = st.task
+                                w_t = ready_tensors[t.task_idx]
+                                full_out = st.out_start == 0 and st.out_len == t.out_dim
+                                for dst in range(efsdp_size):
+                                    size_d, off_d = t.dim1_splits[dst]
+                                    if size_d <= 0:
+                                        continue
+                                    n = size_d * st.out_len
+                                    c = send_cursors[dst]
+                                    if full_out:
+                                        slice_view = w_t[off_d : off_d + size_d]
+                                    else:
+                                        slice_view = w_t[
+                                            off_d : off_d + size_d, st.out_start : st.out_start + st.out_len
+                                        ]
+                                    send_cpu[c : c + n].copy_(slice_view.reshape(-1))
+                                    send_cursors[dst] = c + n
+                                if st.is_last_for_task:
+                                    dropped = ready_tensors.pop(t.task_idx)
+                                    ready_bytes = max(0, ready_bytes - dropped.numel() * dropped.element_size())
+                                    del dropped
+                            if my_round and pool is not None:
+                                _fill_prefetch()
+
+                            if comm_device.type != "cpu":
+                                send_dev = send_cpu.to(comm_device)
+                                recv_dev = torch.empty(sum(recv_splits), dtype=wire_dtype, device=comm_device)
+                            else:
+                                send_dev = send_cpu
+                                recv_dev = torch.empty(sum(recv_splits), dtype=wire_dtype)
+                        except Exception as exc:
+                            round_err = f"expert_round[{round_idx}]: {type(exc).__name__}: {exc}"
+                            send_cpu = None
+                            send_dev = None
+                            recv_dev = None
+
+                    # Per-round EFSDP failure gate BEFORE entering all_to_all_single (never WORLD barrier!).
+                    round_summary = _kimi_group_check_error(
+                        efsdp_group,
+                        round_err,
+                        stage=f"expert_round[{round_idx}]",
+                        world_rank=world_rank,
+                        comm_device=comm_device,
+                        flag_buf=efsdp_flag_buf,
+                    )
+                    if round_summary is not None:
+                        del send_dev, recv_dev, send_cpu
+                        stage_error = stage_error or round_summary
+                        group_aborted = True
+                        break
+
+                    assert send_dev is not None and recv_dev is not None
+                    if uniform_all_ranks:
+                        dist.all_to_all_single(
+                            recv_dev.view(efsdp_size, first_split),
+                            send_dev.view(efsdp_size, first_split),
+                            group=efsdp_group,
+                        )
+                    else:
+                        dist.all_to_all_single(
+                            recv_dev,
+                            send_dev,
+                            output_split_sizes=recv_splits,
+                            input_split_sizes=send_splits,
+                            group=efsdp_group,
+                        )
+
+                    recv_cpu: torch.Tensor | None = None
+                    try:
+                        recv_cpu = recv_dev.to("cpu") if comm_device.type != "cpu" else recv_dev
+                        del send_dev, recv_dev, send_cpu
+                        send_dev = None
+                        recv_dev = None
+                        send_cpu = None
+
+                        recv_cursor = 0
+                        for src in range(efsdp_size):
+                            slot_start = recv_cursor
+                            pos = slot_start
+                            for st in round_subs[src]:
+                                t = st.task
+                                size_me, _ = t.dim1_splits[efsdp_rank]
+                                if size_me <= 0:
+                                    continue
+                                n = size_me * st.out_len
+                                if st.out_start == 0 and st.out_len == t.out_dim:
+                                    t.target_view.copy_(recv_cpu[pos : pos + n].view(size_me, st.out_len))
+                                else:
+                                    t.target_view[:, st.out_start : st.out_start + st.out_len].copy_(
+                                        recv_cpu[pos : pos + n].view(size_me, st.out_len)
+                                    )
+                                pos += n
+                            recv_cursor = slot_start + recv_splits[src]
+                    except Exception as exc:
+                        pending_wb_err = f"expert_writeback[{round_idx}]: {type(exc).__name__}: {exc}"
+                    finally:
+                        del send_dev, recv_dev, send_cpu, recv_cpu
+
+                if not group_aborted:
+                    if pending_wb_err is None:
+                        try:
+                            while in_flight:
+                                _, est_b, fut = in_flight.popleft()
+                                in_flight_bytes = max(0, in_flight_bytes - est_b)
+                                _, st_evict = fut.result()
+                                evict_stats.merge(st_evict)
+                                total_opens += 1 + st_evict.extra_scale_opens
+                        except Exception as exc:
+                            pending_wb_err = f"expert_drain: {type(exc).__name__}: {exc}"
+                    wb_summary = _kimi_group_check_error(
+                        efsdp_group,
+                        pending_wb_err,
+                        stage="expert_writeback_final",
+                        world_rank=world_rank,
+                        comm_device=comm_device,
+                        flag_buf=efsdp_flag_buf,
+                    )
+                    if wb_summary is not None:
+                        stage_error = stage_error or wb_summary
+                        group_aborted = True
+                        break
+            finally:
+                if pool is not None:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                ready_tensors.clear()
+
+    return total_opens, used_comm_devices, evict_stats, stage_error
+
+
+def _kimi_chunked_broadcast_tensor(
+    dst_local: torch.Tensor,
+    src_tensor: torch.Tensor | None,
+    *,
+    global_shape: tuple[int, ...],
+    offsets: tuple[int, ...],
+    wire_dtype: torch.dtype,
+    src_global_rank: int,
+    is_owner: bool,
+    group: dist.ProcessGroup,
+    comm_device: torch.device,
+    max_comm_bytes: int,
+    status_group: dist.ProcessGroup | None = None,
+    status_dev: torch.device | None = None,
+    flag_buf: torch.Tensor | None = None,
+    world_rank: int = 0,
+    stage_prefix: str = "broadcast",
+) -> str | None:
+    """Broadcast a tensor in chunks strictly bounded by ``max_comm_bytes``,
+    with pre-chunk allocation gates, immediate buffer/value release before each
+    next chunk allocation, and a post-writeback group gate."""
+    elem_bytes = wire_dtype.itemsize
+    total_elems = 1
+    for d in global_shape:
+        total_elems *= d
+    if total_elems == 0:
+        return None
+
+    sg = status_group if status_group is not None else group
+    sdev = status_dev if status_dev is not None else _kimi_comm_device_for_group(sg)
+    full_match = (offsets == (0,) * len(global_shape)) and (tuple(dst_local.shape) == global_shape)
+    chunk_elems = max(1, max_comm_bytes // max(1, elem_bytes))
+
+    src_flat: torch.Tensor | None = None
+    staging: torch.Tensor | None = None
+    dst_flat: torch.Tensor | None = None
+    pending_err: str | None = None
+
+    try:
+        if is_owner:
+            if src_tensor is None:
+                raise RuntimeError(f"{stage_prefix}: owner missing source tensor")
+            src_flat = src_tensor.reshape(-1)
+        if dst_local.numel() > 0:
+            if full_match and dst_local.is_contiguous():
+                dst_flat = dst_local.view(-1)
+            elif total_elems > chunk_elems:
+                staging = torch.empty(total_elems, dtype=wire_dtype, device="cpu")
+    except Exception as exc:
+        pending_err = f"{stage_prefix}_setup: {type(exc).__name__}: {exc}"
+
+    chunk_idx = 0
+    for off in range(0, total_elems, chunk_elems):
+        n = min(chunk_elems, total_elems - off)
+        buf: torch.Tensor | None = None
+        chunk_err = pending_err
+        if chunk_err is None:
+            try:
+                if is_owner:
+                    assert src_flat is not None
+                    chunk_src = src_flat[off : off + n]
+                    buf = (
+                        chunk_src.to(comm_device).contiguous() if comm_device.type != "cpu" else chunk_src.contiguous()
+                    )
+                else:
+                    buf = torch.empty(n, dtype=wire_dtype, device=comm_device)
+            except Exception as exc:
+                chunk_err = f"{stage_prefix}_alloc[{chunk_idx}]: {type(exc).__name__}: {exc}"
+                buf = None
+
+        pre_summary = _kimi_group_check_error(
+            sg,
+            chunk_err,
+            stage=f"{stage_prefix}_pre[{chunk_idx}]",
+            world_rank=world_rank,
+            comm_device=sdev,
+            flag_buf=flag_buf,
+        )
+        if pre_summary is not None:
+            del buf, staging
+            return pre_summary
+
+        assert buf is not None
+        dist.broadcast(buf, src=src_global_rank, group=group)
+
+        val: torch.Tensor | None = None
+        try:
+            if dst_local.numel() > 0:
+                val = buf.to("cpu") if (comm_device.type != "cpu" and dst_local.is_cpu) else buf
+                if dst_flat is not None:
+                    dst_flat[off : off + n].copy_(val)
+                elif staging is not None:
+                    staging[off : off + n].copy_(val)
+                else:
+                    # Single-chunk slice/non-contiguous copy directly without staging allocation.
+                    reshaped = val.view(global_shape)
+                    if full_match:
+                        dst_local.copy_(reshaped)
+                    else:
+                        slices = tuple(slice(s, s + sz) for s, sz in zip(offsets, dst_local.shape, strict=True))
+                        dst_local.copy_(reshaped[slices] if slices else reshaped)
+                    del reshaped
+        except Exception as exc:
+            pending_err = f"{stage_prefix}_writeback[{chunk_idx}]: {type(exc).__name__}: {exc}"
+        finally:
+            # Release previous chunk's host value BEFORE allocating the next chunk's comm buffer.
+            del val
+            del buf
+        chunk_idx += 1
+
+    if pending_err is None and staging is not None and dst_local.numel() > 0:
+        try:
+            staged_view = staging.view(global_shape)
+            if full_match:
+                dst_local.copy_(staged_view)
+            else:
+                slices = tuple(slice(s, s + sz) for s, sz in zip(offsets, dst_local.shape, strict=True))
+                dst_local.copy_(staged_view[slices] if slices else staged_view)
+            del staged_view
+        except Exception as exc:
+            pending_err = f"{stage_prefix}_stage_copy: {type(exc).__name__}: {exc}"
+        finally:
+            del staging
+            staging = None
+    elif staging is not None:
+        del staging
+
+    return _kimi_group_check_error(
+        sg,
+        pending_err,
+        stage=f"{stage_prefix}_final",
+        world_rank=world_rank,
+        comm_device=sdev,
+        flag_buf=flag_buf,
+    )
+
+
+def _kimi_load_dense_sharded_group(
+    root: Path,
+    orig_fsdp_group: dist.ProcessGroup,
+    fsdp_size: int,
+    fsdp_rank: int,
+    orig_rep_group: dist.ProcessGroup | None,
+    rep_size: int,
+    rep_rank: int,
+    tasks: list[_KimiDenseTask],
+    *,
+    num_workers: int,
+    dense_wave_bytes: int,
+    max_comm_bytes: int,
+    drop_cache: bool,
+    local_world_size: int,
+    world_rank: int,
+    world_size: int,
+    dense_backend: str,
+    prefetch_bytes: int = 512 * 1024 * 1024,
+    resolved_fsdp: tuple[dist.ProcessGroup, torch.device, dist.ProcessGroup, torch.device, torch.Tensor] | None = None,
+    resolved_rep: tuple[dist.ProcessGroup, torch.device, torch.Tensor] | None = None,
+) -> tuple[int, list[torch.device], _KimiEvictStats, str | None]:
+    """Load Shard(0) dense params by opening each dense shard on 1 owner rank
+    and scattering via send+recv budget-bounded AlltoAllV with pre-allocated
+    failure gates, byte-bounded host prefetch, and short-shard-safe non-
+    contiguous writeback."""
+    from collections import defaultdict, deque
+    from concurrent.futures import ThreadPoolExecutor
+
+    used_comm_devices: list[torch.device] = []
+    total_opens = 0
+    evict_stats = _KimiEvictStats()
+    group_error: str | None = None
+    if not tasks:
+        return 0, used_comm_devices, evict_stats, None
+
+    if orig_rep_group is None or rep_size <= 1 or rep_rank == 0:
+        if resolved_fsdp is not None:
+            fsdp_group, comm_device, status_group, status_dev, status_flag_buf = resolved_fsdp
+        else:
+            fsdp_group = _kimi_resolve_comm_group(orig_fsdp_group, dense_backend, world_size)
+            comm_device = _kimi_comm_device_for_group(fsdp_group)
+            fsdp_ranks = _kimi_group_ranks_tuple(fsdp_group)
+            world_gloo = _kimi_get_world_gloo_group()
+            status_group = (
+                world_gloo if (world_gloo is not None and fsdp_ranks == tuple(range(world_size))) else fsdp_group
+            )
+            status_dev = _kimi_comm_device_for_group(status_group)
+            status_flag_buf = torch.zeros(1, dtype=torch.int32, device=status_dev)
+        used_comm_devices.append(comm_device)
+
+        tasks_by_shard: dict[str, list[_KimiDenseTask]] = defaultdict(list)
+        shards_est_bytes: dict[str, int] = defaultdict(int)
+        for t in tasks:
+            tasks_by_shard[t.shard].append(t)
+            shards_est_bytes[t.shard] += max(2, t.param_numel * 2)
+
+        # Phase 1: Owner assignment, header & A_log validation, metadata alloc/migration, gated BEFORE all_reduce.
+        my_shards: list[str] = []
+        owner_tasks_all: list[list[_KimiDenseTask]] = []
+        my_headers: dict[str, tuple[int, dict[str, Any]]] = {}
+        meta_dev: torch.Tensor | None = None
+        local_error: str | None = None
+
+        def _inspect_hdr(sname: str) -> tuple[str, tuple[int, dict[str, Any]]]:
+            return sname, _kimi_read_safetensors_header(root / sname)
+
+        try:
+            shard_owners = _kimi_assign_dense_shard_owners(
+                shards_est_bytes, fsdp_size, local_world_size=local_world_size
+            )
+            owner_shards: list[list[str]] = [[] for _ in range(fsdp_size)]
+            for sname in sorted(tasks_by_shard):
+                owner_shards[shard_owners[sname]].append(sname)
+
+            for r in range(fsdp_size):
+                flat: list[_KimiDenseTask] = []
+                for sname in owner_shards[r]:
+                    flat.extend(tasks_by_shard[sname])
+                owner_tasks_all.append(flat)
+
+            my_shards = owner_shards[fsdp_rank]
+            meta_cpu = torch.zeros(len(tasks), dtype=torch.int32)
+            if num_workers <= 1 or len(my_shards) <= 1:
+                for sname in my_shards:
+                    my_headers[sname] = _kimi_read_safetensors_header(root / sname)
+            else:
+                with ThreadPoolExecutor(max_workers=min(num_workers, len(my_shards))) as pool:
+                    for sname, hinfo in pool.map(_inspect_hdr, my_shards):
+                        my_headers[sname] = hinfo
+
+            for t in owner_tasks_all[fsdp_rank]:
+                data_base, hdr = my_headers[t.shard]
+                info = hdr.get(t.name)
+                if info is None:
+                    raise ValueError(f"Missing tensor {t.name} in {t.shard}")
+                shape = list(info["shape"])
+                dt = _KIMI_ST_DTYPE_MAP[info["dtype"]]
+                if t.name.endswith(".A_log") and shape == [128] and t.global_shape == (96,):
+                    off0, off1 = info["data_offsets"]
+                    with open(root / t.shard, "rb") as fh:
+                        fh.seek(data_base + off0)
+                        raw = fh.read(off1 - off0)
+                    arr = torch.frombuffer(bytearray(raw), dtype=dt)
+                    if torch.count_nonzero(arr[96:]):
+                        raise ValueError(f"Nonzero KDA padding in {t.name}")
+                elif tuple(shape) != t.global_shape:
+                    raise ValueError(f"Invalid shape for {t.name}: {shape}, expected {t.global_shape}")
+                meta_cpu[t.task_idx] = _KIMI_DTYPE_TO_CODE[dt]
+            meta_dev = meta_cpu.to(status_dev) if status_dev.type != "cpu" else meta_cpu
+        except Exception as exc:
+            local_error = f"{type(exc).__name__}: {exc}"
+            meta_dev = None
+
+        hdr_summary = _kimi_group_check_error(
+            status_group,
+            local_error,
+            stage="dense_header",
+            world_rank=world_rank,
+            comm_device=status_dev,
+            flag_buf=status_flag_buf,
+        )
+        if hdr_summary is not None:
+            del meta_dev
+            group_error = hdr_summary
+        else:
+            assert meta_dev is not None
+            dist.all_reduce(meta_dev, op=dist.ReduceOp.MAX, group=status_group)
+            meta_synced: torch.Tensor | None = None
+            meta_d2h_err: str | None = None
+            try:
+                meta_synced = meta_dev.to("cpu") if status_dev.type != "cpu" else meta_dev
+            except Exception as exc:
+                meta_d2h_err = f"dense_meta_d2h: {type(exc).__name__}: {exc}"
+            finally:
+                del meta_dev
+            meta_d2h_summary = _kimi_group_check_error(
+                status_group,
+                meta_d2h_err,
+                stage="dense_meta_d2h",
+                world_rank=world_rank,
+                comm_device=status_dev,
+                flag_buf=status_flag_buf,
+            )
+            if meta_d2h_summary is not None:
+                group_error = meta_d2h_summary
+
+        if group_error is None:
+            assert meta_synced is not None
+            dtype_codes = sorted({int(meta_synced[t.task_idx].item()) for t in tasks})
+            ready_tensors: dict[int, torch.Tensor] = {}
+            noncontig_staging: dict[int, torch.Tensor] = {}
+            ready_bytes = 0
+            in_flight_bytes = 0
+            my_shard_order = list(my_shards)
+            shard_est_bytes = {
+                sname: sum(
+                    t.param_numel * _KIMI_CODE_TO_DTYPE[int(meta_synced[t.task_idx].item())].itemsize
+                    for t in tasks_by_shard[sname]
+                )
+                for sname in my_shard_order
+            }
+            shard_cursor = 0
+            in_flight: deque[tuple[str, int, Any]] = deque()
+            max_in_flight = max(1, min(num_workers, len(my_shard_order))) if my_shard_order else 0
+
+            pool: ThreadPoolExecutor | None = None
+            prefetch_init_err: str | None = None
+
+            def _fill_prefetch(force_one: bool = False) -> None:
+                nonlocal shard_cursor, in_flight_bytes
+                assert pool is not None
+                while len(in_flight) < max_in_flight and shard_cursor < len(my_shard_order):
+                    sname = my_shard_order[shard_cursor]
+                    next_b = shard_est_bytes.get(sname, 0)
+                    if not force_one and (in_flight or ready_bytes > 0):
+                        if ready_bytes + in_flight_bytes + next_b > prefetch_bytes:
+                            break
+                    shard_cursor += 1
+                    fut = pool.submit(
+                        _kimi_read_dense_shard_full,
+                        root,
+                        sname,
+                        tasks_by_shard[sname],
+                        my_headers[sname],
+                        drop_cache,
+                    )
+                    in_flight.append((sname, next_b, fut))
+                    in_flight_bytes += next_b
+                    if ready_bytes + in_flight_bytes > evict_stats.max_prefetch_bytes:
+                        evict_stats.max_prefetch_bytes = ready_bytes + in_flight_bytes
+                    if force_one:
+                        break
+
+            try:
+                if max_in_flight > 0:
+                    pool = ThreadPoolExecutor(max_workers=max_in_flight)
+                    _fill_prefetch()
+            except Exception as exc:
+                prefetch_init_err = f"dense_prefetch_init: {type(exc).__name__}: {exc}"
+
+            try:
+                init_summary = _kimi_group_check_error(
+                    status_group,
+                    prefetch_init_err,
+                    stage="dense_prefetch_init",
+                    world_rank=world_rank,
+                    comm_device=status_dev,
+                    flag_buf=status_flag_buf,
+                )
+                aborted = False
+                if init_summary is not None:
+                    group_error = init_summary
+                    aborted = True
+
+                for code in dtype_codes:
+                    if aborted:
+                        break
+                    wire_dtype = _KIMI_CODE_TO_DTYPE[code]
+                    elem_bytes = wire_dtype.itemsize
+                    owner_tasks_dt: list[list[_KimiDenseTask]] = [
+                        [t for t in owner_tasks_all[r] if int(meta_synced[t.task_idx].item()) == code]
+                        for r in range(fsdp_size)
+                    ]
+
+                    plan_err: str | None = None
+                    waves: list[list[list[_KimiDenseChunk]]] = []
+                    try:
+                        waves = _kimi_plan_dense_waves(
+                            owner_tasks_dt,
+                            fsdp_size=fsdp_size,
+                            elem_bytes=elem_bytes,
+                            dense_wave_bytes=dense_wave_bytes,
+                            max_comm_bytes=max_comm_bytes,
+                        )
+                    except Exception as exc:
+                        plan_err = f"dense_plan: {type(exc).__name__}: {exc}"
+
+                    plan_summary = _kimi_group_check_error(
+                        status_group,
+                        plan_err,
+                        stage="dense_plan",
+                        world_rank=world_rank,
+                        comm_device=status_dev,
+                        flag_buf=status_flag_buf,
+                    )
+                    if plan_summary is not None:
+                        group_error = plan_summary
+                        aborted = True
+                        break
+
+                    pending_wb_err: str | None = None
+                    for wave_idx, wave_chunks in enumerate(waves):
+                        my_chunks = wave_chunks[fsdp_rank]
+
+                        send_splits = [0] * fsdp_size
+                        for ch in my_chunks:
+                            t = ch.task
+                            for dst in range(fsdp_size):
+                                sz, _ = t.dim0_splits[dst]
+                                n_d = max(0, min(sz * t.row_elems - ch.elem_off, ch.elem_len))
+                                if n_d > 0:
+                                    send_splits[dst] += n_d
+
+                        recv_splits = [0] * fsdp_size
+                        for src in range(fsdp_size):
+                            acc_src = 0
+                            for ch in wave_chunks[src]:
+                                t = ch.task
+                                sz, _ = t.dim0_splits[fsdp_rank]
+                                n_me = max(0, min(sz * t.row_elems - ch.elem_off, ch.elem_len))
+                                if n_me > 0:
+                                    acc_src += n_me
+                            recv_splits[src] = acc_src
+
+                        pad_self = (sum(send_splits) == 0) or (sum(recv_splits) == 0)
+                        if pad_self:
+                            send_splits[fsdp_rank] += 1
+                            recv_splits[fsdp_rank] += 1
+
+                        wave_err: str | None = pending_wb_err
+                        send_cpu: torch.Tensor | None = None
+                        send_dev: torch.Tensor | None = None
+                        recv_dev: torch.Tensor | None = None
+                        if wave_err is None:
+                            try:
+                                for ch in my_chunks:
+                                    while ch.task.task_idx not in ready_tensors:
+                                        if not in_flight:
+                                            _fill_prefetch(force_one=True)
+                                        _, est_b, fut = in_flight.popleft()
+                                        in_flight_bytes = max(0, in_flight_bytes - est_b)
+                                        loaded_dict, st_evict = fut.result()
+                                        for tid, ten in loaded_dict.items():
+                                            ready_tensors[tid] = ten
+                                            ready_bytes += ten.numel() * ten.element_size()
+                                        if ready_bytes + in_flight_bytes > evict_stats.max_prefetch_bytes:
+                                            evict_stats.max_prefetch_bytes = ready_bytes + in_flight_bytes
+                                        evict_stats.merge(st_evict)
+                                        total_opens += 1
+                                        _fill_prefetch()
+
+                                send_cpu = torch.zeros(sum(send_splits), dtype=wire_dtype)
+                                send_cursors = [0] * fsdp_size
+                                acc = 0
+                                for dst in range(fsdp_size):
+                                    send_cursors[dst] = acc
+                                    acc += send_splits[dst]
+
+                                for ch in my_chunks:
+                                    t = ch.task
+                                    flat = ready_tensors[t.task_idx].reshape(-1)
+                                    for dst in range(fsdp_size):
+                                        sz, off = t.dim0_splits[dst]
+                                        n = max(0, min(sz * t.row_elems - ch.elem_off, ch.elem_len))
+                                        if n <= 0:
+                                            continue
+                                        g0 = off * t.row_elems + ch.elem_off
+                                        c = send_cursors[dst]
+                                        send_cpu[c : c + n].copy_(flat[g0 : g0 + n])
+                                        send_cursors[dst] = c + n
+                                    if ch.is_last_for_task:
+                                        dropped = ready_tensors.pop(t.task_idx)
+                                        ready_bytes = max(0, ready_bytes - dropped.numel() * dropped.element_size())
+                                        del dropped
+                                if my_chunks and pool is not None:
+                                    _fill_prefetch()
+
+                                if comm_device.type != "cpu":
+                                    send_dev = send_cpu.to(comm_device)
+                                    recv_dev = torch.empty(sum(recv_splits), dtype=wire_dtype, device=comm_device)
+                                else:
+                                    send_dev = send_cpu
+                                    recv_dev = torch.empty(sum(recv_splits), dtype=wire_dtype)
+                            except Exception as exc:
+                                wave_err = f"dense_wave[{wave_idx}]: {type(exc).__name__}: {exc}"
+                                send_cpu = None
+                                send_dev = None
+                                recv_dev = None
+
+                        # Per-wave status gate BEFORE entering AlltoAllV.
+                        wave_summary = _kimi_group_check_error(
+                            status_group,
+                            wave_err,
+                            stage=f"dense_wave[{wave_idx}]",
+                            world_rank=world_rank,
+                            comm_device=status_dev,
+                            flag_buf=status_flag_buf,
+                        )
+                        if wave_summary is not None:
+                            del send_dev, recv_dev, send_cpu
+                            group_error = wave_summary
+                            aborted = True
+                            break
+
+                        assert send_dev is not None and recv_dev is not None
+                        dist.all_to_all_single(
+                            recv_dev,
+                            send_dev,
+                            output_split_sizes=recv_splits,
+                            input_split_sizes=send_splits,
+                            group=fsdp_group,
+                        )
+
+                        recv_cpu: torch.Tensor | None = None
+                        try:
+                            recv_cpu = recv_dev.to("cpu") if comm_device.type != "cpu" else recv_dev
+                            del send_dev, recv_dev, send_cpu
+                            send_dev = None
+                            recv_dev = None
+                            send_cpu = None
+
+                            recv_cursor = 0
+                            for src in range(fsdp_size):
+                                slot_start = recv_cursor
+                                pos = slot_start
+                                for ch in wave_chunks[src]:
+                                    t = ch.task
+                                    sz_me, _ = t.dim0_splits[fsdp_rank]
+                                    n = max(0, min(sz_me * t.row_elems - ch.elem_off, ch.elem_len))
+                                    if n <= 0:
+                                        continue
+                                    if ch.is_row_aligned:
+                                        r0 = ch.elem_off // t.row_elems
+                                        r_rows = n // t.row_elems
+                                        view_shape = (r_rows, *t.global_shape[1:])
+                                        t.local[r0 : r0 + r_rows].copy_(recv_cpu[pos : pos + n].view(view_shape))
+                                    elif t.local.is_contiguous():
+                                        t.local.view(-1)[ch.elem_off : ch.elem_off + n].copy_(recv_cpu[pos : pos + n])
+                                    else:
+                                        buf_st = noncontig_staging.get(t.task_idx)
+                                        if buf_st is None:
+                                            buf_st = torch.empty(t.local.numel(), dtype=t.local.dtype, device="cpu")
+                                            noncontig_staging[t.task_idx] = buf_st
+                                        buf_st[ch.elem_off : ch.elem_off + n].copy_(recv_cpu[pos : pos + n])
+                                        # Flush immediately when THIS rank's local shard finishes (never wait
+                                        # for global ch.is_last_for_task, which shorter shards skip with n==0!).
+                                        if ch.elem_off + n == t.local.numel():
+                                            t.local.copy_(buf_st.view_as(t.local))
+                                            del noncontig_staging[t.task_idx]
+                                            del buf_st
+                                    pos += n
+                                recv_cursor = slot_start + recv_splits[src]
+                        except Exception as exc:
+                            pending_wb_err = f"dense_writeback[{wave_idx}]: {type(exc).__name__}: {exc}"
+                        finally:
+                            del send_dev, recv_dev, send_cpu, recv_cpu
+
+                    if not aborted:
+                        if pending_wb_err is None and noncontig_staging:
+                            leftover = sorted(noncontig_staging.keys())[:8]
+                            pending_wb_err = (
+                                f"dense_writeback_final: unflushed non-contiguous staging for task_idx={leftover}"
+                            )
+                        wb_summary = _kimi_group_check_error(
+                            status_group,
+                            pending_wb_err,
+                            stage="dense_writeback_final",
+                            world_rank=world_rank,
+                            comm_device=status_dev,
+                            flag_buf=status_flag_buf,
+                        )
+                        if wb_summary is not None:
+                            group_error = wb_summary
+                            aborted = True
+                            break
+
+                if not aborted:
+                    drain_err: str | None = None
+                    try:
+                        while in_flight:
+                            _, est_b, fut = in_flight.popleft()
+                            in_flight_bytes = max(0, in_flight_bytes - est_b)
+                            _, st_evict = fut.result()
+                            evict_stats.merge(st_evict)
+                            total_opens += 1
+                    except Exception as exc:
+                        drain_err = f"dense_drain: {type(exc).__name__}: {exc}"
+                    drain_summary = _kimi_group_check_error(
+                        status_group,
+                        drain_err,
+                        stage="dense_drain_final",
+                        world_rank=world_rank,
+                        comm_device=status_dev,
+                        flag_buf=status_flag_buf,
+                    )
+                    if drain_summary is not None:
+                        group_error = drain_summary
+            finally:
+                if pool is not None:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                ready_tensors.clear()
+                noncontig_staging.clear()
+
+    # HSDP replicate broadcast: propagate any rep_rank==0 error first, then gated bounded chunked broadcast.
+    if orig_rep_group is not None and rep_size > 1:
+        if resolved_rep is not None:
+            rep_group, rep_comm_device, rep_flag_buf = resolved_rep
+        else:
+            rep_group = _kimi_resolve_comm_group(orig_rep_group, dense_backend, world_size)
+            rep_comm_device = _kimi_comm_device_for_group(rep_group)
+            rep_flag_buf = torch.zeros(1, dtype=torch.int32, device=rep_comm_device)
+        used_comm_devices.append(rep_comm_device)
+        rep_summary = _kimi_group_check_error(
+            rep_group,
+            group_error,
+            stage="dense_hsdp_pre_bcast",
+            world_rank=world_rank,
+            comm_device=rep_comm_device,
+            flag_buf=rep_flag_buf,
+        )
+        if rep_summary is not None:
+            return total_opens, used_comm_devices, evict_stats, rep_summary
+
+        src_global = dist.get_global_rank(rep_group, 0)
+        for t in tasks:
+            if t.local.numel() == 0:
+                continue
+            bcast_err = _kimi_chunked_broadcast_tensor(
+                t.local,
+                t.local if rep_rank == 0 else None,
+                global_shape=tuple(t.local.shape),
+                offsets=(0,) * t.local.ndim,
+                wire_dtype=t.local.dtype,
+                src_global_rank=src_global,
+                is_owner=(rep_rank == 0),
+                group=rep_group,
+                comm_device=rep_comm_device,
+                max_comm_bytes=max_comm_bytes,
+                status_group=rep_group,
+                status_dev=rep_comm_device,
+                flag_buf=rep_flag_buf,
+                world_rank=world_rank,
+                stage_prefix=f"dense_hsdp_bcast[{t.task_idx}]",
+            )
+            if bcast_err is not None:
+                return total_opens, used_comm_devices, evict_stats, bcast_err
+
+    return total_opens, used_comm_devices, evict_stats, group_error
+
+
+def _kimi_load_dense_replicated_world(
+    root: Path,
+    tasks: list[_KimiDenseTask],
+    *,
+    num_workers: int,
+    max_comm_bytes: int,
+    drop_cache: bool,
+    local_world_size: int,
+    world_rank: int,
+    world_size: int,
+    dense_backend: str,
+    ctrl_group: dist.ProcessGroup,
+    ctrl_flag_buf: torch.Tensor | None = None,
+    resolved_comm: tuple[dist.ProcessGroup, torch.device] | None = None,
+) -> tuple[int, list[torch.device], _KimiEvictStats]:
+    """Load replicated/non-DTensor dense parameters by reading each shard on 1
+    owner rank, gating header/read/chunked-broadcast status across WORLD with
+    pre-allocated flags, and broadcasting in ``max_comm_bytes``-bounded
+    chunks."""
+    from collections import defaultdict
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not tasks:
+        return 0, [], _KimiEvictStats()
+    if resolved_comm is not None:
+        comm_group, comm_device = resolved_comm
+    else:
+        comm_group = _kimi_resolve_comm_group(dist.group.WORLD, dense_backend, world_size)
+        comm_device = _kimi_comm_device_for_group(comm_group)
+    ctrl_dev = _kimi_comm_device_for_group(ctrl_group)
+    flag_buf = ctrl_flag_buf if ctrl_flag_buf is not None else torch.zeros(1, dtype=torch.int32, device=ctrl_dev)
+    evict_stats = _KimiEvictStats()
+
+    tasks_by_shard: dict[str, list[_KimiDenseTask]] = defaultdict(list)
+    shards_est_bytes: dict[str, int] = defaultdict(int)
+    for t in tasks:
+        tasks_by_shard[t.shard].append(t)
+        shards_est_bytes[t.shard] += max(2, t.param_numel * 2)
+
+    shard_owners: dict[str, int] = {}
+    my_shards: list[str] = []
+    my_headers: dict[str, tuple[int, dict[str, Any]]] = {}
+    meta_dev: torch.Tensor | None = None
+    local_error: str | None = None
+
+    try:
+        shard_owners = _kimi_assign_dense_shard_owners(shards_est_bytes, world_size, local_world_size=local_world_size)
+        my_shards = sorted(s for s, owner in shard_owners.items() if owner == world_rank)
+        meta_cpu = torch.zeros(len(tasks), dtype=torch.int32)
+        for sname in my_shards:
+            my_headers[sname] = _kimi_read_safetensors_header(root / sname)
+        for sname in my_shards:
+            data_base, hdr = my_headers[sname]
+            for t in tasks_by_shard[sname]:
+                info = hdr.get(t.name)
+                if info is None:
+                    raise ValueError(f"Missing tensor {t.name} in {t.shard}")
+                shape = list(info["shape"])
+                dt = _KIMI_ST_DTYPE_MAP[info["dtype"]]
+                if t.name.endswith(".A_log") and shape == [128] and t.global_shape == (96,):
+                    off0, off1 = info["data_offsets"]
+                    with open(root / sname, "rb") as fh:
+                        fh.seek(data_base + off0)
+                        raw = fh.read(off1 - off0)
+                    arr = torch.frombuffer(bytearray(raw), dtype=dt)
+                    if torch.count_nonzero(arr[96:]):
+                        raise ValueError(f"Nonzero KDA padding in {t.name}")
+                elif tuple(shape) != t.global_shape:
+                    raise ValueError(f"Invalid shape for {t.name}: {shape}, expected {t.global_shape}")
+                meta_cpu[t.task_idx] = _KIMI_DTYPE_TO_CODE[dt]
+        meta_dev = meta_cpu.to(ctrl_dev) if ctrl_dev.type != "cpu" else meta_cpu
+    except Exception as exc:
+        local_error = f"{type(exc).__name__}: {exc}"
+        meta_dev = None
+
+    _kimi_world_check_error_or_raise(
+        ctrl_group, local_error, stage="replicated_header", world_rank=world_rank, flag_buf=flag_buf
+    )
+    assert meta_dev is not None
+    dist.all_reduce(meta_dev, op=dist.ReduceOp.MAX, group=ctrl_group)
+    meta_synced: torch.Tensor | None = None
+    d2h_err: str | None = None
+    try:
+        meta_synced = meta_dev.to("cpu") if ctrl_dev.type != "cpu" else meta_dev
+    except Exception as exc:
+        d2h_err = f"replicated_meta_d2h: {type(exc).__name__}: {exc}"
+    finally:
+        del meta_dev
+    _kimi_world_check_error_or_raise(
+        ctrl_group, d2h_err, stage="replicated_meta_d2h", world_rank=world_rank, flag_buf=flag_buf
+    )
+    assert meta_synced is not None
+
+    # Read assigned shards inside try/except, then gate across WORLD before ANY broadcast.
+    total_opens = 0
+    my_loaded: dict[int, torch.Tensor] = {}
+    read_error: str | None = None
+    try:
+        if my_shards:
+            if num_workers <= 1 or len(my_shards) <= 1:
+                for sname in my_shards:
+                    loaded_dict, st_evict = _kimi_read_dense_shard_full(
+                        root, sname, tasks_by_shard[sname], my_headers[sname], drop_cache
+                    )
+                    my_loaded.update(loaded_dict)
+                    evict_stats.merge(st_evict)
+                    total_opens += 1
+            else:
+                with ThreadPoolExecutor(max_workers=min(num_workers, len(my_shards))) as pool:
+                    futs = [
+                        pool.submit(
+                            _kimi_read_dense_shard_full,
+                            root,
+                            sname,
+                            tasks_by_shard[sname],
+                            my_headers[sname],
+                            drop_cache,
+                        )
+                        for sname in my_shards
+                    ]
+                    for fut in futs:
+                        loaded_dict, st_evict = fut.result()
+                        my_loaded.update(loaded_dict)
+                        evict_stats.merge(st_evict)
+                        total_opens += 1
+    except Exception as exc:
+        read_error = f"replicated_read: {type(exc).__name__}: {exc}"
+        my_loaded.clear()
+
+    _kimi_world_check_error_or_raise(
+        ctrl_group, read_error, stage="replicated_read", world_rank=world_rank, flag_buf=flag_buf
+    )
+
+    for sname in sorted(tasks_by_shard):
+        owner = shard_owners[sname]
+        for t in tasks_by_shard[sname]:
+            wire_dtype = _KIMI_CODE_TO_DTYPE[int(meta_synced[t.task_idx].item())]
+            src_tensor = my_loaded.pop(t.task_idx) if world_rank == owner else None
+            bcast_err = _kimi_chunked_broadcast_tensor(
+                t.local,
+                src_tensor,
+                global_shape=t.global_shape,
+                offsets=t.offsets,
+                wire_dtype=wire_dtype,
+                src_global_rank=owner,
+                is_owner=(world_rank == owner),
+                group=comm_group,
+                comm_device=comm_device,
+                max_comm_bytes=max_comm_bytes,
+                status_group=ctrl_group,
+                status_dev=ctrl_dev,
+                flag_buf=flag_buf,
+                world_rank=world_rank,
+                stage_prefix=f"replicated_bcast[{t.task_idx}]",
+            )
+            del src_tensor
+            if bcast_err is not None:
+                my_loaded.clear()
+                raise RuntimeError(f"[kimi_fast_load] {bcast_err}")
+
+    return total_opens, [comm_device], evict_stats
+
+
+def _kimi_load_dense_local_only(
+    root: Path,
+    tasks: list[_KimiDenseTask],
+    *,
+    num_workers: int,
+    drop_cache: bool,
+) -> tuple[int, _KimiEvictStats]:
+    """Direct multithreaded shard-sorted dense loader for world_size==1,
+    ``dense_fast=False`` fallback, or exotic placements.
+
+    Releases each ``get_slice`` reference immediately and advises eviction only
+    on the exact contiguous byte sub-range read.
+    """
+    from collections import defaultdict
+    from concurrent.futures import ThreadPoolExecutor
+
+    from safetensors import safe_open
+
+    if not tasks:
+        return 0, _KimiEvictStats()
+    by_shard: dict[str, list[_KimiDenseTask]] = defaultdict(list)
+    for t in tasks:
+        if t.local.numel() > 0:
+            by_shard[t.shard].append(t)
+
+    @torch.no_grad()
+    def _read_one(sname: str, stasks: list[_KimiDenseTask]) -> tuple[int, _KimiEvictStats]:
+        spath = root / sname
+        data_base, hdr = _kimi_read_safetensors_header(spath)
+        ordered = sorted(stasks, key=lambda t: hdr[t.name]["data_offsets"][0])
+        ranges: list[tuple[int, int]] = []
+        st = _KimiEvictStats()
+        with safe_open(spath, framework="pt", device="cpu") as sf:
+            for t in ordered:
+                tinfo = hdr[t.name]
+                off0, off1 = tinfo["data_offsets"]
+                eb = _KIMI_ST_DTYPE_MAP[tinfo["dtype"]].itemsize
+                source = sf.get_slice(t.name)
+                is_padded_alog = False
+                try:
+                    shape = source.get_shape()
+                    if t.name.endswith(".A_log") and shape == [128] and t.global_shape == (96,):
+                        is_padded_alog = True
+                        if torch.count_nonzero(source[96:]):
+                            raise ValueError(f"Nonzero KDA padding in {t.name}")
+                    elif tuple(shape) != t.global_shape:
+                        raise ValueError(f"Invalid shape for {t.name}: {shape}, expected {t.global_shape}")
+                    slices = tuple(slice(s, s + sz) for s, sz in zip(t.offsets, t.local.shape, strict=True))
+                    t.local.copy_(source[slices] if slices else source[()])
+                finally:
+                    del source
+                if len(t.global_shape) == 0:
+                    ranges.append((off0, off1))
+                elif (
+                    t.offsets[1:] == (0,) * (len(t.global_shape) - 1)
+                    and tuple(t.local.shape[1:]) == t.global_shape[1:]
+                ):
+                    s0 = t.offsets[0]
+                    e0 = s0 + int(t.local.shape[0])
+                    ranges.append((off0 + s0 * t.row_elems * eb, off0 + e0 * t.row_elems * eb))
+                    if is_padded_alog:
+                        ranges.append((off0 + 96 * eb, off0 + 128 * eb))
+                else:
+                    # Non-leading-dim slice: skip full-tensor eviction to avoid evicting unread sibling pages.
+                    pass
+        if drop_cache:
+            _kimi_evict_file_ranges(spath, data_base, ranges, stats=st)
+        return 1, st
+
+    total_opens = 0
+    total_stats = _KimiEvictStats()
+    if num_workers <= 1 or len(by_shard) <= 1:
+        for sname, stasks in by_shard.items():
+            opens, st = _read_one(sname, stasks)
+            total_opens += opens
+            total_stats.merge(st)
+    else:
+        with ThreadPoolExecutor(max_workers=min(num_workers, len(by_shard))) as pool:
+            futs = [pool.submit(_read_one, sname, stasks) for sname, stasks in by_shard.items()]
+            for fut in futs:
+                opens, st = fut.result()
+                total_opens += opens
+                total_stats.merge(st)
+    return total_opens, total_stats
+
+
+def _kimi_digest_json(obj: Any) -> str:
+    import hashlib
+
+    raw = json.dumps(obj, sort_keys=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _load_kimi_k31_weights_sharded_legacy(model: torch.nn.Module, checkpoint: str) -> None:
     """Read local Kimi HF shards, including BF16 and packed MXFP4 expert
     projections."""
     from safetensors import safe_open
@@ -2297,6 +4601,772 @@ def load_kimi_k31_weights_sharded(model: torch.nn.Module, checkpoint: str) -> No
                 raise ValueError(f"Invalid shape for {name}: {shape}, expected {param.shape}")
             slices = tuple(slice(start, start + size) for start, size in zip(offsets, local.shape, strict=True))
             local.copy_(source[slices])
+
+
+@torch.no_grad()
+def load_kimi_k31_weights_sharded(model: torch.nn.Module, checkpoint: str) -> None:
+    """Read local Kimi HF shards, including BF16 and packed MXFP4 expert
+    projections.
+
+    Opt-in fast path (``RELAX_KIMI_FAST_SHARDED_LOAD=1``; defaults to ``0`` for
+    verbatim legacy loading) eliminates EFSDP 4x read amplification and Dense
+    ``safe_open`` storms via deterministic single-owner shard reads, per-shard
+    offset sorting, byte-bounded multithreaded prefetch, joint send+recv
+    budget-bounded ``all_to_all_single`` scatter (supporting ``auto`` /
+    ``hccl`` / ``gloo`` backends independently for Expert and Dense), WORLD-
+    lifecycle re-entrant Gloo subgroup caching, pre-allocated global & per-
+    round failure gates, and post-consumption range-scoped page cache eviction.
+    """
+    import hashlib
+    import time
+
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+    from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+
+    is_dist = dist.is_initialized() and dist.get_world_size() > 1
+    world_size = dist.get_world_size() if is_dist else 1
+    world_rank = dist.get_rank() if is_dist else 0
+
+    # Gate the top-level opt-in flag across WORLD before branching so a single
+    # rank with a mismatched or unparseable RELAX_KIMI_FAST_SHARDED_LOAD never
+    # deadlocks peers (uses CPU Gloo when available; zero NPU/HBM touch).
+    fast_load_err: str | None = None
+    fast_load = False
+    try:
+        fast_load = bool(Envs.RELAX_KIMI_FAST_SHARDED_LOAD)
+    except Exception as exc:
+        fast_load_err = f"{type(exc).__name__}: {exc}"
+
+    ctrl_group: dist.ProcessGroup | None = None
+    ctrl_dev: torch.device | None = None
+    world_flag_buf: torch.Tensor | None = None
+    if is_dist:
+        ctrl_group = _kimi_get_ctrl_group()
+        ctrl_dev = _kimi_comm_device_for_group(ctrl_group)
+        world_flag_buf = torch.zeros(1, dtype=torch.int32, device=ctrl_dev)
+        mode_flags = torch.tensor(
+            [
+                int(fast_load and fast_load_err is None),
+                int((not fast_load) and fast_load_err is None),
+                int(fast_load_err is not None),
+            ],
+            dtype=torch.int32,
+            device=ctrl_dev,
+        )
+        dist.all_reduce(mode_flags, op=dist.ReduceOp.MAX, group=ctrl_group)
+        has_true, has_false, has_err = [int(x) for x in mode_flags.tolist()]
+        if has_err or (has_true and has_false):
+            gathered_modes: list[tuple[int, bool, str | None] | None] = [None] * world_size
+            dist.all_gather_object(gathered_modes, (world_rank, fast_load, fast_load_err), group=ctrl_group)
+            errs = [(r, m) for item in gathered_modes if item is not None for r, _, m in (item,) if m is not None]
+            if errs:
+                raise RuntimeError(
+                    f"[kimi_fast_load] RELAX_KIMI_FAST_SHARDED_LOAD parse error: {_kimi_format_rank_errors(errs)}"
+                )
+            true_ranks = [r for item in gathered_modes if item is not None for r, fl, _ in (item,) if fl]
+            false_ranks = [r for item in gathered_modes if item is not None for r, fl, _ in (item,) if not fl]
+            raise RuntimeError(
+                f"[kimi_fast_load] Inconsistent RELAX_KIMI_FAST_SHARDED_LOAD across ranks: "
+                f"enabled on {len(true_ranks)} rank(s) (e.g. {true_ranks[:4]}), "
+                f"disabled on {len(false_ranks)} rank(s) (e.g. {false_ranks[:4]})"
+            )
+    elif fast_load_err is not None:
+        raise ValueError(fast_load_err)
+
+    if not fast_load:
+        _load_kimi_k31_weights_sharded_legacy(model, checkpoint)
+        return
+
+    t0 = time.monotonic()
+    root: Path | None = None
+    ckpt_realpath = ""
+    index_sha256 = ""
+    preflight_error: str | None = None
+    index: dict[str, str] = {}
+    index_digest = ""
+    config_tuple: tuple[Any, ...] = ()
+    expert_fast = True
+    dense_fast = True
+    expert_backend = "auto"
+    dense_backend = "auto"
+    num_workers = 2
+    prefetch_mb = 512
+    batch_projs = 8
+    dense_wave_mb = 128
+    max_comm_mb = 256
+    drop_cache = True
+    local_world_size = 1
+
+    expert_group_map: dict[tuple[int, ...], tuple[dist.ProcessGroup | None, int, int, list[_KimiExpertProjTask]]] = {}
+    dense_sharded_map: dict[
+        tuple[tuple[int, ...], tuple[int, ...]],
+        tuple[dist.ProcessGroup, int, int, dist.ProcessGroup | None, int, int, list[_KimiDenseTask]],
+    ] = {}
+    dense_replicated: list[_KimiDenseTask] = []
+    dense_local_only: list[_KimiDenseTask] = []
+    needed_gloo_groups: set[tuple[int, ...]] = set()
+    expert_plan_digests: list[tuple[tuple[int, ...], str]] = []
+    dense_plan_digests: list[tuple[tuple[int, ...], tuple[int, ...], int, int, str, str]] = []
+    replicated_digest = ""
+
+    try:
+        if not isinstance(checkpoint, (str, os.PathLike)) or not str(checkpoint).strip():
+            raise ValueError(f"Invalid checkpoint path: {checkpoint!r}")
+        root = Path(checkpoint)
+        ckpt_realpath = os.path.realpath(str(root))
+
+        expert_fast = bool(Envs.RELAX_KIMI_LOAD_EXPERT_FAST)
+        dense_fast = bool(Envs.RELAX_KIMI_LOAD_DENSE_FAST)
+        expert_backend = str(Envs.RELAX_KIMI_LOAD_EXPERT_BACKEND)
+        dense_backend = str(Envs.RELAX_KIMI_LOAD_DENSE_BACKEND)
+        num_workers = _kimi_clamp_int(Envs.RELAX_KIMI_LOAD_WORKERS, 1, 16)
+        prefetch_mb = _kimi_clamp_int(Envs.RELAX_KIMI_LOAD_PREFETCH_MB, 1, 8192)
+        batch_projs = _kimi_clamp_int(Envs.RELAX_KIMI_LOAD_EXPERT_BATCH_PROJS, 1, 64)
+        dense_wave_mb = _kimi_clamp_int(Envs.RELAX_KIMI_LOAD_DENSE_BATCH_MB, 1, 2048)
+        max_comm_mb = _kimi_clamp_int(Envs.RELAX_KIMI_LOAD_MAX_COMM_MB, 1, 4096)
+        drop_cache = bool(Envs.RELAX_KIMI_LOAD_DROP_CACHE)
+        local_world_size = _kimi_parse_local_world_size(world_size)
+        config_tuple = (
+            fast_load,
+            expert_fast,
+            dense_fast,
+            expert_backend,
+            dense_backend,
+            batch_projs,
+            dense_wave_mb,
+            max_comm_mb,
+            local_world_size,
+        )
+
+        index_bytes = (root / "model.safetensors.index.json").read_bytes()
+        index_sha256 = hashlib.sha256(index_bytes).hexdigest()
+        index_raw = json.loads(index_bytes.decode("utf-8"))
+        if not isinstance(index_raw, dict) or not isinstance(index_raw.get("weight_map"), dict):
+            raise ValueError(f"Invalid model.safetensors.index.json in {root}")
+        index = index_raw["weight_map"]
+        index_digest = _kimi_digest_json(sorted(index.items()))
+
+        for name, param in model.state_dict(keep_vars=True).items():
+            is_dt = isinstance(param, DTensor)
+            if is_dt:
+                local = param.to_local()
+                _, offsets = compute_local_shape_and_global_offset(param.shape, param.device_mesh, param.placements)
+            else:
+                local = param
+                offsets = (0,) * param.ndim
+
+            if ".experts." in name and name not in index:
+                if local.numel() > 0 and local.shape[2:] != param.shape[2:]:
+                    raise ValueError("Kimi per-expert weights do not support output-axis sharding")
+                if local.shape[0] == 0:
+                    continue
+                efsdp_group = None
+                efsdp_size = 1
+                efsdp_rank = 0
+                dim1_splits: tuple[tuple[int, int], ...] = ((int(local.shape[1]), int(offsets[1])),)
+                if is_dt and is_dist and expert_fast:
+                    for mesh_dim, placement in enumerate(param.placements):
+                        if isinstance(placement, Shard) and placement.dim == 1:
+                            sz = int(param.device_mesh.size(mesh_dim))
+                            if sz > 1:
+                                efsdp_group = param.device_mesh.get_group(mesh_dim)
+                                efsdp_size = sz
+                                efsdp_rank = int(param.device_mesh.get_local_rank(mesh_dim))
+                                dim1_splits = tuple(
+                                    _local_shard_size_and_offset(placement, int(param.shape[1]), sz, r)
+                                    for r in range(sz)
+                                )
+                            break
+
+                gkey = _kimi_group_ranks_tuple(efsdp_group) if efsdp_group is not None else ()
+                if efsdp_group is not None:
+                    if expert_backend == "hccl" and str(dist.get_backend(efsdp_group)).lower() != "hccl":
+                        raise RuntimeError(
+                            f"RELAX_KIMI_LOAD_EXPERT_BACKEND='hccl' requested, but EFSDP group uses "
+                            f"{dist.get_backend(efsdp_group)!r}"
+                        )
+                    if expert_backend == "gloo" and str(dist.get_backend(efsdp_group)).lower() != "gloo":
+                        needed_gloo_groups.add(gkey)
+                if gkey not in expert_group_map:
+                    expert_group_map[gkey] = (efsdp_group, efsdp_size, efsdp_rank, [])
+                task_list = expert_group_map[gkey][3]
+
+                prefix, kind = name.rsplit(".", 1)
+                projections = {"gate_up_proj": ("w1", "w3"), "down_proj": ("w2",)}[kind]
+                width = int(param.shape[1])
+                out_dim = int(param.shape[2]) // len(projections)
+                for local_e_idx in range(int(local.shape[0])):
+                    expert_id = int(offsets[0]) + local_e_idx
+                    chunks = local[local_e_idx].chunk(len(projections), dim=-1)
+                    for proj_name, target_view in zip(projections, chunks, strict=True):
+                        key = f"{prefix}.{expert_id}.{proj_name}.weight"
+                        packed = key not in index
+                        shard = index[key + "_packed"] if packed else index[key]
+                        scale_shard = index[key + "_scale"] if packed else None
+                        task_list.append(
+                            _KimiExpertProjTask(
+                                task_idx=len(task_list),
+                                key=key,
+                                shard=shard,
+                                scale_shard=scale_shard,
+                                packed=packed,
+                                out_dim=out_dim,
+                                width=width,
+                                dim1_splits=dim1_splits,
+                                target_view=target_view,
+                            )
+                        )
+                continue
+
+            # Dense parameter classification.
+            global_shape = tuple(int(d) for d in param.shape)
+            param_numel = int(param.numel())
+            if param_numel == 0:
+                continue
+            shard = index[name]
+            row_elems = param_numel // global_shape[0] if len(global_shape) >= 1 else param_numel
+
+            if not dense_fast or not is_dist:
+                dense_local_only.append(
+                    _KimiDenseTask(
+                        task_idx=len(dense_local_only),
+                        name=name,
+                        shard=shard,
+                        global_shape=global_shape,
+                        param_numel=param_numel,
+                        row_elems=row_elems,
+                        local=local,
+                        offsets=tuple(int(o) for o in offsets),
+                        dim0_splits=(),
+                    )
+                )
+                continue
+
+            if is_dt:
+                shard_dims = [(d, p) for d, p in enumerate(param.placements) if isinstance(p, Shard)]
+                rep_dims = [d for d, p in enumerate(param.placements) if isinstance(p, Replicate)]
+                if (
+                    len(shard_dims) == 1
+                    and shard_dims[0][1].dim == 0
+                    and len(shard_dims) + len(rep_dims) == len(param.placements)
+                    and len(rep_dims) <= 1
+                ):
+                    sd, sp = shard_dims[0]
+                    fsdp_size = int(param.device_mesh.size(sd))
+                    if fsdp_size > 1:
+                        fsdp_group = param.device_mesh.get_group(sd)
+                        fsdp_rank = int(param.device_mesh.get_local_rank(sd))
+                        if rep_dims:
+                            rd = rep_dims[0]
+                            rep_size = int(param.device_mesh.size(rd))
+                            rep_group = param.device_mesh.get_group(rd) if rep_size > 1 else None
+                            rep_rank = int(param.device_mesh.get_local_rank(rd)) if rep_size > 1 else 0
+                        else:
+                            rep_group, rep_size, rep_rank = None, 1, 0
+                        fsdp_ranks = _kimi_group_ranks_tuple(fsdp_group)
+                        rep_ranks = _kimi_group_ranks_tuple(rep_group) if rep_group is not None else ()
+                        if fsdp_ranks[fsdp_rank] != world_rank:
+                            raise RuntimeError(
+                                f"Dense FSDP mesh coordinate mismatch on rank {world_rank}: "
+                                f"fsdp_ranks[{fsdp_rank}]={fsdp_ranks[fsdp_rank]}"
+                            )
+                        if rep_ranks and rep_ranks[rep_rank] != world_rank:
+                            raise RuntimeError(
+                                f"Dense HSDP rep coordinate mismatch on rank {world_rank}: "
+                                f"rep_ranks[{rep_rank}]={rep_ranks[rep_rank]}"
+                            )
+                        for g_check, r_check in ((fsdp_group, fsdp_ranks), (rep_group, rep_ranks)):
+                            if g_check is None:
+                                continue
+                            if dense_backend == "hccl" and str(dist.get_backend(g_check)).lower() != "hccl":
+                                raise RuntimeError(
+                                    f"RELAX_KIMI_LOAD_DENSE_BACKEND='hccl' requested, but Dense group uses "
+                                    f"{dist.get_backend(g_check)!r}"
+                                )
+                            if dense_backend == "gloo" and str(dist.get_backend(g_check)).lower() != "gloo":
+                                needed_gloo_groups.add(r_check)
+                        dkey = (fsdp_ranks, rep_ranks)
+                        if dkey not in dense_sharded_map:
+                            dense_sharded_map[dkey] = (
+                                fsdp_group,
+                                fsdp_size,
+                                fsdp_rank,
+                                rep_group,
+                                rep_size,
+                                rep_rank,
+                                [],
+                            )
+                        dlist = dense_sharded_map[dkey][6]
+                        dim0_splits = tuple(
+                            _local_shard_size_and_offset(sp, global_shape[0], fsdp_size, r) for r in range(fsdp_size)
+                        )
+                        exp_local_shape = (dim0_splits[fsdp_rank][0], *global_shape[1:])
+                        if tuple(int(x) for x in local.shape) != exp_local_shape:
+                            raise ValueError(
+                                f"Dense local shard shape mismatch for {name}: got {tuple(local.shape)}, "
+                                f"expected {exp_local_shape}"
+                            )
+                        dlist.append(
+                            _KimiDenseTask(
+                                task_idx=len(dlist),
+                                name=name,
+                                shard=shard,
+                                global_shape=global_shape,
+                                param_numel=param_numel,
+                                row_elems=row_elems,
+                                local=local,
+                                offsets=tuple(int(o) for o in offsets),
+                                dim0_splits=dim0_splits,
+                            )
+                        )
+                        continue
+                if len(rep_dims) == len(param.placements):
+                    if dense_backend == "hccl" and str(dist.get_backend(dist.group.WORLD)).lower() != "hccl":
+                        raise RuntimeError(
+                            f"RELAX_KIMI_LOAD_DENSE_BACKEND='hccl' requested, but WORLD group uses "
+                            f"{dist.get_backend(dist.group.WORLD)!r}"
+                        )
+                    if dense_backend == "gloo" and str(dist.get_backend(dist.group.WORLD)).lower() != "gloo":
+                        needed_gloo_groups.add(tuple(range(world_size)))
+                    dense_replicated.append(
+                        _KimiDenseTask(
+                            task_idx=len(dense_replicated),
+                            name=name,
+                            shard=shard,
+                            global_shape=global_shape,
+                            param_numel=param_numel,
+                            row_elems=row_elems,
+                            local=local,
+                            offsets=tuple(int(o) for o in offsets),
+                            dim0_splits=(),
+                        )
+                    )
+                    continue
+            else:
+                if dense_backend == "hccl" and str(dist.get_backend(dist.group.WORLD)).lower() != "hccl":
+                    raise RuntimeError(
+                        f"RELAX_KIMI_LOAD_DENSE_BACKEND='hccl' requested, but WORLD group uses "
+                        f"{dist.get_backend(dist.group.WORLD)!r}"
+                    )
+                if dense_backend == "gloo" and str(dist.get_backend(dist.group.WORLD)).lower() != "gloo":
+                    needed_gloo_groups.add(tuple(range(world_size)))
+                dense_replicated.append(
+                    _KimiDenseTask(
+                        task_idx=len(dense_replicated),
+                        name=name,
+                        shard=shard,
+                        global_shape=global_shape,
+                        param_numel=param_numel,
+                        row_elems=row_elems,
+                        local=local,
+                        offsets=tuple(int(o) for o in offsets),
+                        dim0_splits=(),
+                    )
+                )
+                continue
+
+            dense_local_only.append(
+                _KimiDenseTask(
+                    task_idx=len(dense_local_only),
+                    name=name,
+                    shard=shard,
+                    global_shape=global_shape,
+                    param_numel=param_numel,
+                    row_elems=row_elems,
+                    local=local,
+                    offsets=tuple(int(o) for o in offsets),
+                    dim0_splits=(),
+                )
+            )
+
+        # Build canonical per-group plan digests (including target param.dtype & HSDP local shape/coords).
+        for gkey, (_, _, _, etasks) in expert_group_map.items():
+            if gkey:
+                digest = _kimi_digest_json(
+                    [
+                        [
+                            t.key,
+                            t.shard,
+                            t.scale_shard,
+                            t.packed,
+                            t.out_dim,
+                            t.width,
+                            list(t.dim1_splits),
+                            str(t.target_view.dtype),
+                        ]
+                        for t in etasks
+                    ]
+                )
+                expert_plan_digests.append((gkey, digest))
+
+        for (fsdp_ranks, rep_ranks), (_, _, fsdp_rank_g, _, _, rep_rank_g, dtasks) in dense_sharded_map.items():
+            fsdp_digest = _kimi_digest_json(
+                [[t.name, t.shard, list(t.global_shape), list(t.dim0_splits), str(t.local.dtype)] for t in dtasks]
+            )
+            rep_local_digest = _kimi_digest_json(
+                [
+                    fsdp_rank_g,
+                    [[list(t.local.shape), list(t.offsets), str(t.local.dtype)] for t in dtasks],
+                ]
+            )
+            dense_plan_digests.append((fsdp_ranks, rep_ranks, fsdp_rank_g, rep_rank_g, fsdp_digest, rep_local_digest))
+
+        replicated_digest = _kimi_digest_json(
+            [
+                [t.name, t.shard, list(t.global_shape), list(t.local.shape), list(t.offsets), str(t.local.dtype)]
+                for t in dense_replicated
+            ]
+        )
+    except Exception as exc:
+        preflight_error = f"{type(exc).__name__}: {exc}"
+
+    # WORLD preflight consistency check & collective Gloo subgroup initialization.
+    if is_dist:
+        assert ctrl_group is not None and world_flag_buf is not None
+        payload = {
+            "rank": world_rank,
+            "error": preflight_error,
+            "config": config_tuple,
+            "ckpt_realpath": ckpt_realpath,
+            "index_sha256": index_sha256,
+            "index_digest": index_digest,
+            "expert_plans": expert_plan_digests,
+            "dense_plans": dense_plan_digests,
+            "replicated_digest": replicated_digest,
+            "needed_gloo": sorted(needed_gloo_groups),
+        }
+        all_payloads: list[dict[str, Any] | None] = [None] * world_size
+        dist.all_gather_object(all_payloads, payload, group=ctrl_group)
+        valid_payloads = [p for p in all_payloads if p is not None]
+
+        err_list = [(int(p["rank"]), str(p["error"])) for p in valid_payloads if p["error"] is not None]
+        if err_list:
+            raise RuntimeError(
+                f"[kimi_fast_load] Preflight failed on {len(err_list)}/{world_size} rank(s): "
+                f"{_kimi_format_rank_errors(err_list)}"
+            )
+
+        ref = valid_payloads[0]
+        bad_cfg = [int(p["rank"]) for p in valid_payloads[1:] if p["config"] != ref["config"]]
+        if bad_cfg:
+            raise RuntimeError(
+                f"[kimi_fast_load] Preflight config mismatch across ranks: rank 0 has {ref['config']!r}, "
+                f"diverging rank(s) {bad_cfg[:8]}"
+            )
+        bad_ckpt = [
+            int(p["rank"])
+            for p in valid_payloads[1:]
+            if p["ckpt_realpath"] != ref["ckpt_realpath"]
+            or p["index_sha256"] != ref["index_sha256"]
+            or p["index_digest"] != ref["index_digest"]
+        ]
+        if bad_ckpt:
+            raise RuntimeError(
+                f"[kimi_fast_load] Preflight checkpoint identity/index mismatch across ranks: "
+                f"diverging rank(s) {bad_ckpt[:8]}"
+            )
+        bad_rep = [int(p["rank"]) for p in valid_payloads[1:] if p["replicated_digest"] != ref["replicated_digest"]]
+        if bad_rep:
+            raise RuntimeError(
+                f"[kimi_fast_load] Preflight replicated parameter plan mismatch on rank(s) {bad_rep[:8]}"
+            )
+
+        # Verify every EFSDP group's member ranks agree on membership, order, and task digest (incl. target dtype).
+        exp_seen: dict[tuple[int, ...], dict[int, tuple[int, str]]] = {}
+        for p in valid_payloads:
+            rk = int(p["rank"])
+            for ord_idx, (gkey, digest) in enumerate(p["expert_plans"]):
+                exp_seen.setdefault(tuple(gkey), {})[rk] = (ord_idx, digest)
+        for gkey, members in exp_seen.items():
+            if set(members.keys()) != set(gkey):
+                missing = sorted(set(gkey) - set(members.keys()))
+                raise RuntimeError(
+                    f"[kimi_fast_load] Preflight EFSDP group {gkey[:8]} missing member rank(s) {missing[:8]}"
+                )
+            if len(set(members.values())) > 1:
+                raise RuntimeError(
+                    f"[kimi_fast_load] Preflight EFSDP expert plan digest/order mismatch within group {gkey[:8]}"
+                )
+
+        # Verify every Dense FSDP/HSDP group's members agree on order, coords, task digest, and HSDP local shapes.
+        dense_by_fsdp: dict[tuple[int, ...], dict[int, tuple[int, str]]] = {}
+        dense_by_rep: dict[tuple[int, ...], dict[int, tuple[int, str, str]]] = {}
+        for p in valid_payloads:
+            rk = int(p["rank"])
+            for ord_idx, item in enumerate(p["dense_plans"]):
+                fsdp_ranks_raw, rep_ranks_raw, fsdp_rk_g, rep_rk_g, fsdp_dig, rep_loc_dig = item
+                fsdp_ranks_t = tuple(fsdp_ranks_raw)
+                rep_ranks_t = tuple(rep_ranks_raw)
+                if fsdp_rk_g < 0 or fsdp_rk_g >= len(fsdp_ranks_t) or fsdp_ranks_t[fsdp_rk_g] != rk:
+                    raise RuntimeError(f"[kimi_fast_load] Preflight Dense FSDP rank coordinate mismatch for rank {rk}")
+                dense_by_fsdp.setdefault(fsdp_ranks_t, {})[rk] = (ord_idx, fsdp_dig)
+                if rep_ranks_t:
+                    if rep_rk_g < 0 or rep_rk_g >= len(rep_ranks_t) or rep_ranks_t[rep_rk_g] != rk:
+                        raise RuntimeError(
+                            f"[kimi_fast_load] Preflight Dense HSDP rep coordinate mismatch for rank {rk}"
+                        )
+                    dense_by_rep.setdefault(rep_ranks_t, {})[rk] = (ord_idx, fsdp_dig, rep_loc_dig)
+        for fsdp_ranks_t, members in dense_by_fsdp.items():
+            if set(members.keys()) != set(fsdp_ranks_t):
+                missing = sorted(set(fsdp_ranks_t) - set(members.keys()))
+                raise RuntimeError(
+                    f"[kimi_fast_load] Preflight Dense FSDP group {fsdp_ranks_t[:8]} missing member rank(s) {missing[:8]}"
+                )
+            if len(set(members.values())) > 1:
+                raise RuntimeError(
+                    f"[kimi_fast_load] Preflight Dense FSDP plan digest mismatch within group {fsdp_ranks_t[:8]}"
+                )
+        for rep_ranks_t, members in dense_by_rep.items():
+            if set(members.keys()) != set(rep_ranks_t):
+                missing = sorted(set(rep_ranks_t) - set(members.keys()))
+                raise RuntimeError(
+                    f"[kimi_fast_load] Preflight Dense HSDP rep group {rep_ranks_t[:8]} missing member rank(s) {missing[:8]}"
+                )
+            if len(set(members.values())) > 1:
+                raise RuntimeError(
+                    f"[kimi_fast_load] Preflight Dense HSDP rep plan/local-shape mismatch within group {rep_ranks_t[:8]}"
+                )
+
+        global_needed_gloo = [tuple(g) for p in valid_payloads for g in p["needed_gloo"]]
+        if global_needed_gloo:
+            _kimi_ensure_gloo_subgroups_world(global_needed_gloo, world_size, world_rank, ctrl_group=ctrl_group)
+    elif preflight_error is not None:
+        raise RuntimeError(f"[kimi_fast_load] Preflight failed: {preflight_error}")
+
+    assert root is not None
+    # Pre-resolve all communication groups & pre-allocate per-group 1-int32 error flags
+    # under a unified WORLD gate BEFORE entering any Stage 1/2/3 collective.
+    expert_groups_list = list(expert_group_map.values())
+    dense_sharded_items = list(dense_sharded_map.items())
+    expert_resolved: dict[int, tuple[dist.ProcessGroup, torch.device, torch.Tensor]] = {}
+    dense_fsdp_resolved: dict[
+        tuple[tuple[int, ...], tuple[int, ...]],
+        tuple[dist.ProcessGroup, torch.device, dist.ProcessGroup, torch.device, torch.Tensor],
+    ] = {}
+    dense_rep_resolved: dict[
+        tuple[tuple[int, ...], tuple[int, ...]],
+        tuple[dist.ProcessGroup, torch.device, torch.Tensor],
+    ] = {}
+    replicated_resolved: tuple[dist.ProcessGroup, torch.device] | None = None
+    setup_err: str | None = None
+    if is_dist:
+        try:
+            world_gloo = _kimi_get_world_gloo_group()
+            full_world_tuple = tuple(range(world_size))
+            for grp_idx, (orig_efsdp_group, efsdp_size, _, etasks) in enumerate(expert_groups_list):
+                if etasks and orig_efsdp_group is not None and efsdp_size > 1:
+                    pg = _kimi_resolve_comm_group(orig_efsdp_group, expert_backend, world_size)
+                    dev = _kimi_comm_device_for_group(pg)
+                    expert_resolved[grp_idx] = (pg, dev, torch.zeros(1, dtype=torch.int32, device=dev))
+            for dkey, (orig_fsdp, _, _, orig_rep, rep_sz, rep_rk, dtasks) in dense_sharded_items:
+                if not dtasks:
+                    continue
+                if orig_rep is None or rep_sz <= 1 or rep_rk == 0:
+                    fpg = _kimi_resolve_comm_group(orig_fsdp, dense_backend, world_size)
+                    fdev = _kimi_comm_device_for_group(fpg)
+                    franks = _kimi_group_ranks_tuple(fpg)
+                    spg = world_gloo if (world_gloo is not None and franks == full_world_tuple) else fpg
+                    sdev = _kimi_comm_device_for_group(spg)
+                    dense_fsdp_resolved[dkey] = (fpg, fdev, spg, sdev, torch.zeros(1, dtype=torch.int32, device=sdev))
+                if orig_rep is not None and rep_sz > 1:
+                    rpg = _kimi_resolve_comm_group(orig_rep, dense_backend, world_size)
+                    rdev = _kimi_comm_device_for_group(rpg)
+                    dense_rep_resolved[dkey] = (rpg, rdev, torch.zeros(1, dtype=torch.int32, device=rdev))
+            if dense_replicated:
+                wpg = _kimi_resolve_comm_group(dist.group.WORLD, dense_backend, world_size)
+                wdev = _kimi_comm_device_for_group(wpg)
+                replicated_resolved = (wpg, wdev)
+        except Exception as exc:
+            setup_err = f"comm_group_setup: {type(exc).__name__}: {exc}"
+        assert ctrl_group is not None and world_flag_buf is not None
+        _kimi_world_check_error_or_raise(
+            ctrl_group, setup_err, stage="comm_group_setup", world_rank=world_rank, flag_buf=world_flag_buf
+        )
+
+    dense_wave_bytes = dense_wave_mb * 1024 * 1024
+    max_comm_bytes = max_comm_mb * 1024 * 1024
+    prefetch_bytes = prefetch_mb * 1024 * 1024
+    used_comm_devices: list[torch.device] = []
+    expert_opens = 0
+    dense_opens = 0
+    total_evict_stats = _KimiEvictStats()
+
+    try:
+        # Stage 1: Experts (EFSDP per-round + post-writeback gates inside; WORLD rollup after all groups finish).
+        expert_opens, exp_devs, exp_evict, exp_err = _kimi_load_experts_fast(
+            root,
+            index,
+            expert_groups_list,
+            num_workers=num_workers,
+            batch_projs=batch_projs,
+            max_comm_bytes=max_comm_bytes,
+            drop_cache=drop_cache,
+            world_rank=world_rank,
+            world_size=world_size,
+            expert_backend=expert_backend,
+            prefetch_bytes=prefetch_bytes,
+            resolved_groups=expert_resolved if is_dist else None,
+        )
+        used_comm_devices.extend(exp_devs)
+        total_evict_stats.merge(exp_evict)
+        if is_dist:
+            assert ctrl_group is not None and world_flag_buf is not None
+            _kimi_world_check_error_or_raise(
+                ctrl_group, exp_err, stage="expert_stage", world_rank=world_rank, flag_buf=world_flag_buf
+            )
+        elif exp_err is not None:
+            raise RuntimeError(f"[kimi_fast_load] {exp_err}")
+
+        # Stage 2: Dense sharded (per-wave + post-writeback + HSDP bcast gates inside; WORLD rollup after all groups).
+        dense_stage_err: str | None = None
+        for dkey, (
+            fsdp_group,
+            fsdp_size,
+            fsdp_rank,
+            rep_group,
+            rep_size,
+            rep_rank,
+            dtasks,
+        ) in dense_sharded_items:
+            opens, d_devs, d_evict, d_err = _kimi_load_dense_sharded_group(
+                root,
+                fsdp_group,
+                fsdp_size,
+                fsdp_rank,
+                rep_group,
+                rep_size,
+                rep_rank,
+                dtasks,
+                num_workers=num_workers,
+                dense_wave_bytes=dense_wave_bytes,
+                max_comm_bytes=max_comm_bytes,
+                drop_cache=drop_cache,
+                local_world_size=local_world_size,
+                world_rank=world_rank,
+                world_size=world_size,
+                dense_backend=dense_backend,
+                prefetch_bytes=prefetch_bytes,
+                resolved_fsdp=dense_fsdp_resolved.get(dkey),
+                resolved_rep=dense_rep_resolved.get(dkey),
+            )
+            dense_opens += opens
+            used_comm_devices.extend(d_devs)
+            total_evict_stats.merge(d_evict)
+            if d_err is not None and dense_stage_err is None:
+                dense_stage_err = d_err
+        if is_dist:
+            assert ctrl_group is not None and world_flag_buf is not None
+            _kimi_world_check_error_or_raise(
+                ctrl_group,
+                dense_stage_err,
+                stage="dense_sharded_stage",
+                world_rank=world_rank,
+                flag_buf=world_flag_buf,
+            )
+        elif dense_stage_err is not None:
+            raise RuntimeError(f"[kimi_fast_load] {dense_stage_err}")
+
+        # Stage 3: Dense replicated (WORLD-gated header/read + per-chunk gated broadcast).
+        if dense_replicated:
+            assert ctrl_group is not None and world_flag_buf is not None
+            opens, r_devs, r_evict = _kimi_load_dense_replicated_world(
+                root,
+                dense_replicated,
+                num_workers=num_workers,
+                max_comm_bytes=max_comm_bytes,
+                drop_cache=drop_cache,
+                local_world_size=local_world_size,
+                world_rank=world_rank,
+                world_size=world_size,
+                dense_backend=dense_backend,
+                ctrl_group=ctrl_group,
+                ctrl_flag_buf=world_flag_buf,
+                resolved_comm=replicated_resolved,
+            )
+            dense_opens += opens
+            used_comm_devices.extend(r_devs)
+            total_evict_stats.merge(r_evict)
+
+        # Stage 4: Local-only dense (single-rank, dense_fast=False, or exotic placements).
+        local_err: str | None = None
+        if dense_local_only:
+            try:
+                opens, l_evict = _kimi_load_dense_local_only(
+                    root,
+                    dense_local_only,
+                    num_workers=num_workers,
+                    drop_cache=drop_cache,
+                )
+                dense_opens += opens
+                total_evict_stats.merge(l_evict)
+            except Exception as exc:
+                local_err = f"dense_local: {type(exc).__name__}: {exc}"
+        if is_dist:
+            assert ctrl_group is not None and world_flag_buf is not None
+            _kimi_world_check_error_or_raise(
+                ctrl_group, local_err, stage="dense_local_stage", world_rank=world_rank, flag_buf=world_flag_buf
+            )
+        elif local_err is not None:
+            raise RuntimeError(f"[kimi_fast_load] {local_err}")
+    finally:
+        seen_types: set[str] = set()
+        for dev in used_comm_devices:
+            if dev.type not in seen_types:
+                seen_types.add(dev.type)
+                _kimi_cleanup_comm_device(dev)
+
+    elapsed = time.monotonic() - t0
+    _KIMI_LAST_LOAD_STATS.clear()
+    _KIMI_LAST_LOAD_STATS.update(
+        {
+            "elapsed_s": elapsed,
+            "expert_opens": expert_opens,
+            "dense_opens": dense_opens,
+            "evict_calls": total_evict_stats.calls,
+            "evict_bytes": total_evict_stats.bytes_advised,
+            "evict_failures": total_evict_stats.failures,
+            "extra_scale_opens": total_evict_stats.extra_scale_opens,
+            "max_host_prefetch_bytes": total_evict_stats.max_prefetch_bytes,
+            "expert_backend": expert_backend,
+            "dense_backend": dense_backend,
+            "expert_fast": expert_fast,
+            "dense_fast": dense_fast,
+            "max_comm_mb": max_comm_mb,
+            "prefetch_mb": prefetch_mb,
+        }
+    )
+
+    if not is_dist or world_rank == 0:
+        exp_projs = sum(len(g[3]) for g in expert_group_map.values())
+        dense_cnt = sum(len(g[6]) for g in dense_sharded_map.values()) + len(dense_replicated) + len(dense_local_only)
+        logger.info(
+            "[kimi_fast_load] loaded %d expert projs + %d dense params in %.2fs "
+            "(rank0_opens: expert=%d, dense=%d, extra_scale=%d; "
+            "evict: calls=%d, advised=%.2f GiB, failures=%d; "
+            "host_prefetch_peak=%.1f MiB; "
+            "cfg: exp_fast=%s/%s, dense_fast=%s/%s, workers=%d, prefetch_mb=%d, exp_batch=%d, "
+            "dense_wave_mb=%d, max_comm_mb=%d, drop_cache=%s)",
+            exp_projs,
+            dense_cnt,
+            elapsed,
+            expert_opens,
+            dense_opens,
+            total_evict_stats.extra_scale_opens,
+            total_evict_stats.calls,
+            total_evict_stats.bytes_advised / (2**30),
+            total_evict_stats.failures,
+            total_evict_stats.max_prefetch_bytes / (2**20),
+            expert_fast,
+            expert_backend,
+            dense_fast,
+            dense_backend,
+            num_workers,
+            prefetch_mb,
+            batch_projs,
+            dense_wave_mb,
+            max_comm_mb,
+            drop_cache,
+        )
 
 
 def __ks(shard_path):

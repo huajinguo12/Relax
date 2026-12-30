@@ -170,6 +170,26 @@ class _QSAFusedAttentionProperty(EnvProperty):
         return super().parse(raw)
 
 
+_KIMI_LOAD_BACKENDS = frozenset({"auto", "hccl", "gloo"})
+
+
+class _KimiLoadBackendProperty(EnvProperty):
+    """Validate communication backend selection for Kimi sharded weight
+    loading."""
+
+    def parse(self, raw: str | None) -> str:
+        if raw is None or raw.strip() == "":
+            return str(self._default)
+        value = raw.strip().lower()
+        if value not in _KIMI_LOAD_BACKENDS:
+            expected = ", ".join(sorted(_KIMI_LOAD_BACKENDS))
+            raise ValueError(
+                f"Invalid value for env {self._env}: {mask_if_sensitive(self._env, raw)!r} "
+                f"(expected one of: {expected})"
+            )
+        return value
+
+
 class _EnvsMeta(type):
     """Rejects ``Envs.<NAME> = value``, which would destroy the binding.
 
@@ -268,6 +288,18 @@ class Envs(metaclass=_EnvsMeta):
     RELAX_KIMI_K3_EXPERT_SPLIT = EnvProperty("RELAX_KIMI_K3_EXPERT_SPLIT", bool, False)
     RELAX_KIMI_K3_FUSED_SITU = EnvProperty("RELAX_KIMI_K3_FUSED_SITU", bool, False)
     RELAX_KIMI_K3_FUSED_ATTN_RES = EnvProperty("RELAX_KIMI_K3_FUSED_ATTN_RES", bool, False)
+    # Opt-in Kimi K3.1 FSDP2 fast sharded checkpoint loading & bounded communication controls.
+    RELAX_KIMI_FAST_SHARDED_LOAD = EnvProperty("RELAX_KIMI_FAST_SHARDED_LOAD", bool, False)
+    RELAX_KIMI_LOAD_EXPERT_FAST = EnvProperty("RELAX_KIMI_LOAD_EXPERT_FAST", bool, True)
+    RELAX_KIMI_LOAD_DENSE_FAST = EnvProperty("RELAX_KIMI_LOAD_DENSE_FAST", bool, True)
+    RELAX_KIMI_LOAD_EXPERT_BACKEND = _KimiLoadBackendProperty("RELAX_KIMI_LOAD_EXPERT_BACKEND", str, "auto")
+    RELAX_KIMI_LOAD_DENSE_BACKEND = _KimiLoadBackendProperty("RELAX_KIMI_LOAD_DENSE_BACKEND", str, "auto")
+    RELAX_KIMI_LOAD_WORKERS = EnvProperty("RELAX_KIMI_LOAD_WORKERS", int, 2)
+    RELAX_KIMI_LOAD_PREFETCH_MB = EnvProperty("RELAX_KIMI_LOAD_PREFETCH_MB", int, 512)
+    RELAX_KIMI_LOAD_EXPERT_BATCH_PROJS = EnvProperty("RELAX_KIMI_LOAD_EXPERT_BATCH_PROJS", int, 8)
+    RELAX_KIMI_LOAD_DENSE_BATCH_MB = EnvProperty("RELAX_KIMI_LOAD_DENSE_BATCH_MB", int, 128)
+    RELAX_KIMI_LOAD_MAX_COMM_MB = EnvProperty("RELAX_KIMI_LOAD_MAX_COMM_MB", int, 256)
+    RELAX_KIMI_LOAD_DROP_CACHE = EnvProperty("RELAX_KIMI_LOAD_DROP_CACHE", bool, True)
     RELAX_KIMI_K31_EXPANDED_DSA_BACKEND = EnvProperty("RELAX_KIMI_K31_EXPANDED_DSA_BACKEND", str, None)
     RELAX_KIMI_K31_DSA_SELECTION_REUSE = EnvProperty("RELAX_KIMI_K31_DSA_SELECTION_REUSE", bool, False)
     RELAX_KIMI_K31_DSA_FUSED_INDEXER = EnvProperty("RELAX_KIMI_K31_DSA_FUSED_INDEXER", bool, False)

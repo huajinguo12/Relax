@@ -169,7 +169,9 @@ def _save_checkpoint(tmp_path, weights):
     )
 
 
-def test_kimi_loads_mixed_expert_shards_and_zero_padded_decay(tmp_path) -> None:
+@pytest.mark.parametrize("fast_load", ["0", "1"])
+def test_kimi_loads_mixed_expert_shards_and_zero_padded_decay(tmp_path, monkeypatch, fast_load) -> None:
+    monkeypatch.setenv("RELAX_KIMI_FAST_SHARDED_LOAD", fast_load)
     model = nn.Module()
     model.moe = nn.Module()
     model.moe.experts = nn.Module()
